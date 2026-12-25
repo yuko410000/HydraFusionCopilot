@@ -42,7 +42,9 @@ $cli = 'C:\Tools\Copilot-Codex-Cli\copilot-codex-cli.exe'
 - 模型返回的公开思考摘要在原生思考区展示。摘要的语言和详细程度取决于模型。工具生成时显示大小和耗时，执行后显示结果和执行时间。
 - VS Code 的 `chat.responseStats` 设为 `progressWithMessage`，`chat.responseStatsTokens` 设为 `speed` 可查看最近一次已结算调用的速度。模型尚未返回用量时，事件流的字节数不能换算成令牌数。
 - `/usage` 显示输入、输出、推理、耗时和最近请求明细。`/cache` 查看真实缓存读取量及前缀变化。`/context` 查看上下文。`/compact` 请求 Copilot 压缩，可能消耗当前订阅额度。
-- 想尽快看到结果，可以从低档或中档开始。窗口大小是容量上限。实际输入以用量统计为准。
+- 上下文圆圈优先采用 Copilot 当前会话的统计。尚未收到统计时，使用最近一次主模型的输入和输出。多次调用的累计用量包含重复历史，单独保留在本轮统计和 `/usage` 中。
+- ChatGPT 的工具往返优先使用 Codex 的加密 WebSocket 连接。`/usage` 标明增量或完整发送、输入条目数和编码后的请求大小。上传量、缓存读取和上下文占用是三个不同的指标。
+- 如果订阅流中断并提示已保留会话，请先核对文件，再在原会话发送“继续”。Copilot 会恢复已完成的工具历史。客户端不会自动重发中断的模型请求。
 
 ### 终端命令
 
@@ -64,7 +66,7 @@ $cli = 'C:\Tools\Copilot-Codex-Cli\copilot-codex-cli.exe'
 
 ChatGPT 请求会使用套餐或适用积分。参阅 [OpenAI 的套餐共享说明](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites) 和[用量设置](https://chatgpt.com/settings/usage)。模型列表、档位、应用限额和共享资格由服务提供方决定。GitHub 模式适用 GitHub 的计费规则。
 
-程序默认限制每个进程最多提交 50 次 ChatGPT 推理，工具回传和压缩也会计入。`--limit` 可调整上限。遇到额度错误会暂停新的订阅请求，不自动切到另一家服务。中止请求后已执行的文件操作仍会保留。
+默认不限制模型轮数、进程请求数或普通任务的总时长。由 Copilot 和模型决定何时完成，长任务可能继续消耗积分。可手动停止，或按需用 `--limit` 设置进程级 ChatGPT 请求预算，工具回传和压缩也会计入。网络空闲超时及授权检查仍生效。遇到额度错误会暂停新的订阅请求，不自动切到另一家服务。中止请求后已执行的文件操作仍会保留。
 
 请在合适的工作目录启动。问题、附件、工具说明和执行结果可进入当前订阅的模型上下文。本应用在 `%LOCALAPPDATA%\Copilot-Codex-Cli` 保存受 Windows 用户保护的授权和会话记录。官方 Copilot Runtime 还会按自身规则保存原生会话。`C3_HOME` 只改变本应用的数据目录。
 

@@ -4,6 +4,7 @@ mod approvals;
 mod io;
 mod serve;
 mod state;
+mod usage;
 mod worker;
 use crate::{
     agent::Integration,
@@ -64,6 +65,7 @@ struct Store {
 }
 struct Room {
     chat: ChatState,
+    meta: Value,
     summary: Value,
     approval: approvals::Approval,
     protected: Vec<approvals::SensitiveLocation>,

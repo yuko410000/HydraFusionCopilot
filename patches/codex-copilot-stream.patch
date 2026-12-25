@@ -39,6 +39,65 @@ index 17c968a90ea9ba2f258baee4a0cc9dde8801a725..c0d942603ccf05940725a2817a3e69e5
 +        Ok(stream_response)
      }
  }
+diff --git a/codex-rs/codex-api/src/endpoint/responses_websocket.rs b/codex-rs/codex-api/src/endpoint/responses_websocket.rs
+index 51b981ae551a355b9a48ec3f98c2ffd584ec3ec6..595f7cd0b91877f76b7a156108827ddcdf85dfb0 100644
+--- a/codex-rs/codex-api/src/endpoint/responses_websocket.rs
++++ b/codex-rs/codex-api/src/endpoint/responses_websocket.rs
+@@ -520,6 +520,54 @@ impl ResponsesWebsocketConnection {
+             .is_none_or(|stream| stream.pump_task.is_finished())
+     }
+ 
++    /// A downstream Responses consumer needs the original frames, including
++    /// fields that Codex's agent projection does not retain. Keep the Codex
++    /// connection, frame pump, fragmentation, deadlines and transport errors.
++    /// The caller exclusively owns the connection until response.completed.
++    pub async fn send_raw_create(
++        &mut self,
++        text: String,
++        connection_reused: bool,
++    ) -> Result<(), ApiError> {
++        let mut guard = self.stream.lock().await;
++        let stream = guard.as_mut().ok_or_else(|| {
++            ApiError::Stream("websocket connection is closed".into())
++        })?;
++        stream
++            .send_create(
++                WsRequestText {
++                    text: text.into(),
++                    private: true,
++                },
++                self.idle_timeout,
++                self.telemetry.as_deref(),
++                connection_reused,
++            )
++            .await?
++            .into_result()
++    }
++
++    pub async fn next_raw_event(&mut self) -> Result<String, ApiError> {
++        let mut guard = self.stream.lock().await;
++        let stream = guard.as_mut().ok_or_else(|| {
++            ApiError::Stream("websocket connection is closed".into())
++        })?;
++        loop {
++            let message = tokio::time::timeout(self.idle_timeout, stream.next())
++                .await
++                .map_err(|_| ApiError::Stream("idle timeout waiting for websocket".into()))?
++                .ok_or_else(|| ApiError::Stream("stream closed before response.completed".into()))?
++                .map_err(map_ws_stream_error)?;
++            match message {
++                Message::Text(text) => return Ok(text.to_string()),
++                Message::Close(_) | Message::Binary(_) => {
++                    return Err(ApiError::Stream("expected Responses text frame".into()));
++                }
++                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
++            }
++        }
++    }
++
+     pub async fn stream_request(
+         &self,
+         request: ResponsesWsRequest<'_>,
 diff --git a/codex-rs/codex-client/src/sse.rs b/codex-rs/codex-client/src/sse.rs
 index ed1591f6de4bf4c7d7cef3ecbba8e52d07d2571c..8317e17c953e5c5ca02d57f6e500dd2b4bf5bc75 100644
 --- a/codex-rs/codex-client/src/sse.rs

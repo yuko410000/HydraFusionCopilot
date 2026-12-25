@@ -80,6 +80,8 @@ impl fmt::Display for Tokens {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default)]
+    pub transfer: Option<Transfer>,
     pub tokens: Tokens,
     pub bytes: u64,
     pub prepare_ms: u64,
@@ -92,6 +94,25 @@ pub struct Report {
     pub first_text_ms: Option<u64>,
     pub total_ms: u64,
     pub prefix: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transfer {
+    pub incremental: bool,
+    pub sent: u64,
+    pub sent_items: usize,
+    pub total_items: usize,
+}
+impl fmt::Display for Transfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "WSS {} · 发送 {}/{} 项 · {:.1} KiB",
+            if self.incremental { "增量" } else { "完整" },
+            self.sent_items,
+            self.total_items,
+            self.sent as f64 / 1024.0
+        )
+    }
 }
 impl Report {
     pub fn speed(&self) -> String {
@@ -121,17 +142,24 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}\n{} · 本地 {} ms · 响应头 {} ms · 首段 {} · 首次摘要 {} · 工具首段 {} · 正文首字 {} · 耗时 {} ms\n{}",
+            "{}\n{} · 本地 {} ms · {} {} ms · 首段 {} · 首次摘要 {} · 工具首段 {} · 正文首字 {} · 耗时 {} ms\n{}",
             self.tokens,
             self.speed(),
             self.prepare_ms,
+            if self.transfer.is_some() {
+                "请求发出"
+            } else {
+                "响应头"
+            },
             self.headers_ms,
             ms(self.first_delta_ms),
             ms(self.first_summary_ms),
             ms(self.first_tool_ms),
             ms(self.first_text_ms),
             self.total_ms,
-            self.prefix
+            self.transfer
+                .as_ref()
+                .map_or_else(|| self.prefix.clone(), |t| format!("{} · {t}", self.prefix))
         )
     }
 }
@@ -324,12 +352,20 @@ impl Monitor {
                 self.report.tokens = Tokens::from_usage(&e["response"]["usage"]);
                 self.report.total_ms = time;
             }
-            "error" => bail!("{}", failure(200, e)),
-            "response.failed" => bail!("{}", failure(200, &e["response"])),
+            "error" => bail!("{}", self.event_error(e)),
+            "response.failed" => bail!("{}", self.event_error(&e["response"])),
             "response.incomplete" | "response.cancelled" => bail!("模型未完成回答 · {kind}"),
             _ => {}
         }
         Ok(())
+    }
+    fn event_error(&self, event: &Value) -> String {
+        let message = failure(200, event);
+        if self.report.transfer.is_some() {
+            message.replacen("HTTP 200", "WebSocket", 1)
+        } else {
+            message
+        }
     }
     pub fn finish(&self) -> Result<Report> {
         ensure!(
@@ -340,6 +376,30 @@ impl Monitor {
     }
     pub fn complete(&self) -> bool {
         self.completed
+    }
+    pub(crate) fn interruption(&self) -> String {
+        let protocol = if self.report.transfer.is_some() {
+            "WSS"
+        } else {
+            "HTTPS"
+        };
+        let elapsed = self.start.elapsed();
+        let idle = self.last_event.elapsed();
+        if std::env::var_os("C3_DIAGNOSTICS").is_some() {
+            eprintln!(
+                "Plan · interrupted · {protocol} · stage={} elapsed={}ms idle={}ms bytes={}",
+                self.stage,
+                elapsed.as_millis(),
+                idle.as_millis(),
+                self.report.bytes
+            );
+        }
+        format!(
+            "{protocol} · {} · 已用 {} 秒 · 距上次事件 {} 秒",
+            self.stage,
+            elapsed.as_secs(),
+            idle.as_secs()
+        )
     }
     pub fn progress(&self, rate: f64) -> String {
         let time = self.start.elapsed().as_secs();

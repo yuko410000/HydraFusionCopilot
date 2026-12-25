@@ -41,13 +41,13 @@ cargo test --locked
 .\target\release\copilot-codex-cli.exe doctor
 ```
 
-有完整检出和本地依赖缓存时可使用 `.\scripts\bootstrap.ps1 -SourceOnly -Offline` 复核源码。Codex 部分保留两处小改动，分别开放未经 Agent 事件转换的 HTTP 响应流，以及在消费者关闭时取消 SSE 读取。代码位置见 `patches/codex-copilot-stream.patch`。Copilot SDK 直接使用固定版本。
+有完整检出和本地依赖缓存时可使用 `.\scripts\bootstrap.ps1 -SourceOnly -Offline` 复核源码。Codex 补丁开放未经 Agent 事件转换的 HTTP 和 WebSocket 帧，并在消费者关闭时取消 SSE 读取。代码位置见 `patches/codex-copilot-stream.patch`。Copilot SDK 直接使用固定版本。
 
 默认测试无需推理额度。已经有 GitHub 登录且允许读取模型目录时，可以在临时 PowerShell 中运行下面的测试。模型输出由本地样本提供，文件操作发生在临时目录。
 
 ```powershell
 $env:C3_NATIVE_TEST = 'metadata-only'
-cargo test --locked --lib -- --ignored --test-threads=1 authenticated_runtime_offline_inference native_compaction switch_and_resume_visible_only websocket_models_permissions_reconnect_and_cancel native_execution_isolation_and_recovery read_permission_only_allows_local_files
+cargo test --locked --lib -- --ignored --test-threads=1 authenticated_runtime_offline_inference native_image_history native_compaction switch_and_resume_visible_only websocket_models_permissions_reconnect_and_cancel native_execution_isolation_and_recovery read_permission_only_allows_local_files
 ```
 
 真实订阅测试另行启用，详见 `src/engine/native_test`。它们可能消耗套餐或积分，默认跳过。分发前，先构建锁定依赖，再运行 `.\scripts\package.ps1`。用 `.\scripts\verify-package.ps1 -RuntimeArchive <已下载的官方压缩包>` 验证 ZIP、全新用户目录、错误安装包拦截、重复安装、协议握手和 CLI 入口。

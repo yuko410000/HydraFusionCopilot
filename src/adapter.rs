@@ -35,6 +35,7 @@ pub(crate) struct Adapter {
 }
 struct Active {
     conversation: String,
+    link: crate::plan::TurnLink,
     profile: Profile,
     router: Arc<Router>,
     events: Events,
@@ -48,7 +49,7 @@ struct Stats {
     seen: HashSet<(String, String)>,
     reports: Vec<Report>,
     prefix: Option<Prefix>,
-    failed: Option<String>,
+    failed: Option<anyhow::Error>,
 }
 pub(crate) struct Lease {
     adapter: Arc<Adapter>,
@@ -67,11 +68,10 @@ impl Lease {
         turn.submitted = state.submitted;
         turn.reports = std::mem::take(&mut state.reports);
         branch.prefix = state.prefix.take();
-        ensure!(
-            state.failed.is_none(),
-            "{} · 未向上游重试",
-            state.failed.as_deref().unwrap_or_default()
-        );
+        if let Some(error) = state.failed.take() {
+            let detail = format!("{error} · 未向上游重试");
+            return Err(error.context(detail));
+        }
         // A completely delivered tool-only response can leave a valid SDK
         // session without a final answer. Distinguish it from a broken stream.
         Ok(state
@@ -96,6 +96,7 @@ impl Adapter {
         self.test_sessions.lock().insert(id.into());
         let active = Arc::new(Active {
             conversation: conversation.into(),
+            link: Default::default(),
             profile: profile.clone(),
             router,
             events,
@@ -129,12 +130,9 @@ fn denied() -> CopilotHttpResponse {
     )
 }
 impl Active {
-    fn fail(&self, error: &str) {
-        self.router.note_failure(error);
-        self.state
-            .lock()
-            .failed
-            .get_or_insert_with(|| error.to_owned());
+    fn fail(&self, error: anyhow::Error) {
+        self.router.note_failure(&error.to_string());
+        self.state.lock().failed.get_or_insert(error);
         self.stop.cancel();
     }
     async fn start(
@@ -205,7 +203,7 @@ impl Active {
             biased;
             _=self.stop.cancelled()=>anyhow::bail!("会话已取消"),
             _=r.cancel.cancelled()=>anyhow::bail!("Copilot 已取消本次请求"),
-            result=prepared.open()=>result?,
+            result=prepared.open_for((branch == "main").then_some(&self.link))=>result?,
         };
         Ok((branch, download))
     }
@@ -226,13 +224,13 @@ impl Active {
                 let next=tokio::select!{
                     biased;
                     _=self.stop.cancelled()=>break,
-                    _=cancel.cancelled()=>{self.fail("Copilot 已中止流式传输");break},
+                    _=cancel.cancelled()=>{self.fail(anyhow::anyhow!("Copilot 已中止流式传输"));break},
                     value=input.read(&self.events, name=="main")=>value
                 };
                 let chunk=match next{
                     Ok(v)=>v,
                     Err(e)=>{
-                        self.fail(&e.to_string());
+                        self.fail(e);
                         yield Err(CopilotRequestError::message("Subscription stream interrupted"));
                         break
                     }
@@ -251,7 +249,7 @@ impl Active {
                         }
                         state.reports.push(report.clone());
                     }
-                    let _=self.events.send(Event::Usage{session:session.clone(),report:Box::new(report)});
+                    let _=self.events.send(Event::Usage{session:session.clone(),main:name=="main",report:Box::new(report)});
                 }
                 if let Some(chunk)=chunk{yield Ok(chunk);}
                 if complete{break}
@@ -299,13 +297,15 @@ impl CopilotRequestHandler for Adapter {
             return Ok(denied());
         }
         if r.method != "POST" || !matches!(url.path(), "/responses" | "/v1/responses") {
-            active.fail("Copilot 请求了套餐通道未启用的接口，未发送");
+            active.fail(anyhow::anyhow!(
+                "Copilot 请求了套餐通道未启用的接口，未发送"
+            ));
             return Ok(denied());
         }
         match active.start(&r, ctx).await {
             Ok((name, download)) => Ok(active.respond(id.to_string(), name, download, r.cancel)),
             Err(e) => {
-                active.fail(&e.to_string());
+                active.fail(e);
                 Ok(denied())
             }
         }

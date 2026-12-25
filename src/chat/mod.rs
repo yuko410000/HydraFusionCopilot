@@ -39,7 +39,7 @@ pub struct Options {
     /// 恢复同一账号、同一目录的订阅会话
     #[arg(long)]
     pub resume: Option<String>,
-    /// ChatGPT 进程推理上限，含工具回传，默认 50 次
+    /// 可选的 ChatGPT 进程请求上限，含工具回传。默认不限制
     #[arg(long)]
     pub limit: Option<usize>,
     /// 只允许自动批准工作目录内普通文件的读取
@@ -195,7 +195,9 @@ pub fn usage(r: &Record) -> String {
         text.push_str(&format!("\n最近完成\n{last}"));
     }
     if let Some(total) = &r.total {
-        text.push_str(&format!("\n已完成请求合计\n{total}"));
+        text.push_str(&format!(
+            "\n已完成请求合计（输入含重复历史，与当前上下文占用分开统计）\n{total}"
+        ));
     }
     text.push_str(&format!("\nGitHub Copilot · {} 轮", r.github_turns));
     if let Some(total) = &r.github_total {
@@ -237,6 +239,9 @@ pub fn usage(r: &Record) -> String {
                 thinking,
                 hit
             ));
+            if let Some(t) = &report.transfer {
+                text.push_str(&format!(" · {t}"));
+            }
         }
     }
     text.push_str(&format!(
@@ -304,7 +309,7 @@ async fn connect(services: &Services, t: &Terminal, source: Source) -> Result<()
 pub async fn run(options: Options, root: &Path, auth: Auth) -> Result<()> {
     options.validate()?;
     let cwd = std::env::current_dir()?;
-    let mut services = Services::new(root, &cwd, Some(auth.clone()), options.limit.unwrap_or(50));
+    let mut services = Services::new(root, &cwd, Some(auth.clone()), options.limit);
     services.filter = options.pool.clone();
     services.vision = !options.images.is_empty();
     let services = Arc::new(services);

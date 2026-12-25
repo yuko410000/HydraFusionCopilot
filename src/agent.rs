@@ -14,7 +14,7 @@ use std::{
 };
 /// A single stable SDK append is shared by create and resume. Do not rewrite
 /// previous turns or add a new message to the cache prefix for every tool.
-pub(crate) const PUBLIC_PROGRESS: &str = "默认用简体中文展示面向用户的进度、公开摘要和标题，用户指定其他语言时遵从用户。长任务在开始、关键结果和验证阶段简短说明具体的进展及下一步，避免只有空泛标题。只给可核实的工作摘要，不展示私有推理。任务结束后用普通文本回复用户，说明完成结果或剩余问题。";
+pub(crate) const PUBLIC_PROGRESS: &str = "默认用简体中文展示面向用户的进度、公开摘要和标题，用户指定其他语言时遵从用户。长任务简短说明关键进展，只给可核实的工作摘要，不展示私有推理。根据用户要求判断完成条件，做与任务相称的验证。复用已有验证结果，只有发现具体问题或相关内容发生变化才重复检查。视觉验证优先选有代表性的视图，按需查看细节。满足要求后直接用普通文本给出最终结果和未验证事项，不为可选的美化或优化继续修改。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {

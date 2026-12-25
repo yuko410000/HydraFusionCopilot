@@ -31,6 +31,7 @@ function Confirm-UpstreamSource([string]$Name,[string]$Origin,[string]$Tag,[stri
         }
         $expected = @{
             'codex-rs/codex-api/src/endpoint/responses.rs' = 'c0d942603ccf05940725a2817a3e69e5afa6af67'
+            'codex-rs/codex-api/src/endpoint/responses_websocket.rs' = '595f7cd0b91877f76b7a156108827ddcdf85dfb0'
             'codex-rs/codex-client/src/sse.rs' = '8317e17c953e5c5ca02d57f6e500dd2b4bf5bc75'
         }
         if ($status.Count -ne $expected.Count) { throw 'Unexpected Codex source changes. Nothing was overwritten.' }

@@ -74,7 +74,7 @@ pub struct Services {
     pub root: PathBuf,
     pub cwd: PathBuf,
     pub auth: Option<Auth>,
-    pub limit: usize,
+    pub limit: Option<usize>,
     pub filter: Vec<String>,
     pub vision: bool,
     plans: OnceCell<(Catalog, Arc<Router>)>,
@@ -89,12 +89,17 @@ struct PlanAgent {
 }
 
 impl Services {
-    pub fn new(root: &Path, cwd: &Path, auth: Option<Auth>, limit: usize) -> Self {
+    pub fn new(
+        root: &Path,
+        cwd: &Path,
+        auth: Option<Auth>,
+        limit: impl Into<Option<usize>>,
+    ) -> Self {
         Self {
             root: root.into(),
             cwd: cwd.into(),
             auth,
-            limit,
+            limit: limit.into(),
             filter: vec![],
             vision: false,
             plans: OnceCell::new(),
@@ -308,6 +313,7 @@ impl Services {
         r.provider = source.id().into();
         r.confirmed_budget = None;
         r.native_context = None;
+        r.native_usage = None;
         Ok(())
     }
     pub fn new_record(&self, provider: Source, p: &Profile) -> Result<Record> {

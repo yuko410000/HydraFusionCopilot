@@ -18,6 +18,11 @@ use http::{HeaderMap, HeaderValue, header};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 
+mod socket;
+#[cfg(test)]
+pub(crate) use socket::simulated_delta;
+pub use socket::{Transport, TurnLink};
+
 const IDLE: Duration = Duration::from_secs(180);
 fn provider() -> Provider {
     Provider {
@@ -95,6 +100,14 @@ impl Inference for Plan {
     async fn open(&self, body: Value) -> Result<StreamBody> {
         responses(self.transport.clone(), self.grant().await?, body).await
     }
+    async fn open_main(
+        &self,
+        body: Value,
+        turn: &TurnLink,
+        prefix: &crate::wire::Prefix,
+    ) -> Result<Transport> {
+        turn.start(self, body, prefix).await
+    }
 }
 
 async fn responses(
@@ -126,7 +139,9 @@ pub fn frames(stream: codex_client::ByteStream) -> StreamBody {
         while let Some(result)=rx.recv().await{
             let data=result.map_err(|e|match e{
                 StreamError::Timeout=>anyhow!("ChatGPT 连续 180 秒未返回数据"),
-                StreamError::Stream(_)=>anyhow!("ChatGPT 流中断，未收到 response.completed"),
+                StreamError::Stream(message) if message=="stream closed before completion" =>
+                    anyhow!("ChatGPT 数据流提前结束，未收到 response.completed"),
+                StreamError::Stream(_)=>anyhow!("ChatGPT 流读取失败，未收到 response.completed"),
             })?;
             if !data.is_empty() && data!="[DONE]" {yield data;}
         }
@@ -147,6 +162,10 @@ fn session_key(body: &Value) -> Result<&str> {
 
 fn translate(e: ApiError) -> anyhow::Error {
     match e {
+        ApiError::Stream(message) if message.starts_with("idle timeout") => {
+            anyhow!("ChatGPT WebSocket 长时间无响应")
+        }
+        ApiError::Stream(_) => anyhow!("ChatGPT WebSocket 中断，未收到 response.completed"),
         ApiError::Transport(e) => transport_error(e),
         ApiError::ContextWindowExceeded => {
             anyhow!("ChatGPT 上下文已满，请使用 /compact 或增大当前会话的窗口")
@@ -193,6 +212,37 @@ fn transport_error(e: TransportError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "uses an authorized subscription for the official Codex websocket handshake only"]
+    async fn subscription_websocket_handshake() -> Result<()> {
+        if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("subscription-upgrade") {
+            return Ok(());
+        }
+        let http = crate::auth::client()?;
+        let plan = Plan::new(
+            Auth::new(&crate::storage::home()?, "default", http.clone())?,
+            http,
+        )?;
+        let client = codex_api::ResponsesWebsocketClient::new(provider(), plan.grant().await?);
+        let headers = socket::headers();
+        let factory = socket::factory();
+        let response = tokio::time::timeout(
+            Duration::from_secs(25),
+            client.probe_handshake(&factory, headers, HeaderMap::new(), Duration::from_secs(1)),
+        )
+        .await?
+        .map_err(|e| translate(*e.error))?;
+        eprintln!(
+            "Official Codex websocket handshake · {} · closed={}",
+            response.status,
+            response.immediate_close.is_some()
+        );
+        ensure!(
+            response.status.as_u16() == 101 && response.immediate_close.is_none(),
+            "handshake declined"
+        );
+        Ok(())
+    }
     #[test]
     fn affinity_is_stable_and_scoped() {
         use crate::wire::cache_key;
@@ -217,16 +267,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Clone, Default)]
-    struct Mock {
-        calls: Arc<AtomicUsize>,
+    pub(super) struct Mock {
+        pub(super) calls: Arc<AtomicUsize>,
         status: Option<StatusCode>,
     }
-    fn auth() -> SharedAuthProvider {
+    pub(super) fn auth() -> SharedAuthProvider {
         let mut value = HeaderValue::from_static("Bearer synthetic");
         value.set_sensitive(true);
         Arc::new(Subscription(value))
     }
-    fn body() -> Value {
+    pub(super) fn body() -> Value {
         json!({"store":false,"stream":true,"input":[{"role":"user","content":"hello"}],
         "model":"gpt-6.3-astra","prompt_cache_key":crate::wire::cache_key("fake","one","main")})
     }

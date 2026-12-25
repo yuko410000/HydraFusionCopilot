@@ -14,6 +14,8 @@ pub struct Exchange {
     pub time: u64,
     #[serde(default)]
     pub incomplete: bool,
+    #[serde(default)]
+    pub interrupted: bool,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -63,6 +65,7 @@ mod tests {
             model: "demo".into(),
             time: 0,
             incomplete: false,
+            interrupted: false,
         };
         h.push(make("chatgpt"), "hidden".into());
         h.agent_owner = Some("internal".into());

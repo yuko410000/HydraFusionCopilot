@@ -1,6 +1,6 @@
 use super::io::Dialog;
 use super::*;
-use crate::{agent::Controls, events, metrics::Tokens, permission::display};
+use crate::{agent::Controls, events, host::usage::TurnUsage, permission::display};
 use anyhow::bail;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use copilot_sdk::Attachment;
@@ -166,7 +166,11 @@ impl Job {
             self.record = None;
         }
         let conversation = self.previous.as_mut().context("无法创建会话")?;
+        let changed = conversation.selected()? != (source, profile.clone());
         conversation.select(source, &profile)?;
+        if changed || prompt.trim() == "/compact" {
+            self.host.context(&self.id, &self.turn, None)?;
+        }
         if let Some(room) = self.host.store.lock().rooms.get_mut(&self.id) {
             room.model = self.model.clone();
         }
@@ -187,7 +191,7 @@ impl Job {
             model: &sel["id"],
             part: None,
             thinking: None,
-            tokens: None,
+            usage: TurnUsage::default(),
             names: HashMap::new(),
         };
         let mut closed = false;
@@ -243,7 +247,7 @@ struct Render<'a> {
     model: &'a Value,
     part: Option<String>,
     thinking: Option<(String, Instant)>,
-    tokens: Option<Tokens>,
+    usage: TurnUsage,
     names: HashMap<String, String>,
 }
 impl Render<'_> {
@@ -351,41 +355,15 @@ impl Render<'_> {
                     "result":{"success":ok,"pastTenseMessage":desc}}),
                 )?;
             }
-            Event::Usage { session, report } => {
-                let t = self
-                    .tokens
-                    .as_ref()
-                    .map_or_else(|| report.tokens.clone(), |t| t.merge(&report.tokens));
-                let mut usage = json!({"model":self.model,"_meta":{"copilotCodex":{"speed":report.speed(),
-                    "cacheHitPercent":t.hit_rate(),"lastRequestPrefix":report.prefix,
-                    "durationMs":report.total_ms,"firstTextMs":report.first_text_ms,"firstSummaryMs":report.first_summary_ms,
-                    "firstToolMs":report.first_tool_ms,"reasoningTokens":t.reasoning,"cacheWriteTokens":t.written}}});
-                for (name, count) in [
-                    ("inputTokens", t.input),
-                    ("outputTokens", t.output),
-                    ("cacheReadTokens", t.cached),
-                ] {
-                    if let Some(n) = count {
-                        usage[name] = n.into();
-                    }
-                }
-                // VS Code reads the most recent *single* call for its native
-                // speed indicator, and per-model turn totals for the footer.
-                if report.total_ms > 0 && report.tokens.output.is_some() {
-                    usage["_meta"]["vscode.modelCall"] = json!({
-                        "schemaVersion":1,"sdkSessionId":session,"eventId":Uuid::new_v4().to_string(),
-                        "model":self.model,"turnId":self.turn,"durationMs":report.total_ms,
-                        "timeToFirstTokenMs":report.first_delta_ms,
-                        "outputTtftMs":report.first_text_ms.into_iter().chain(report.first_tool_ms).min(),
-                        "inputTokens":report.tokens.input,"outputTokens":report.tokens.output,
-                        "cacheReadTokens":report.tokens.cached
-                    });
-                }
-                if let (Some(input), Some(output), Some(cached)) = (t.input, t.output, t.cached) {
-                    usage["_meta"]["turnTokenTotals"] = json!([{"model":self.model,"inputTokens":input,
-                        "outputTokens":output,"cachedTokens":cached}]);
-                }
-                self.tokens = Some(t);
+            Event::Context(info) => host.context(self.id, self.turn, Some(info))?,
+            Event::Usage {
+                session,
+                main,
+                report,
+            } => {
+                let usage = self
+                    .usage
+                    .update(&session, self.turn, self.model, main, &report);
                 send(json!({"type":"chat/usage","turnId":self.turn,"usage":usage}))?;
             }
             _ => {}

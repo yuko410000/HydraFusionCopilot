@@ -124,7 +124,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 &root,
                 &env::current_dir()?,
                 Some(auth),
-                cli.options.limit.unwrap_or(50),
+                cli.options.limit,
             );
             services.filter = cli.options.pool.clone();
             copilot_codex_cli::host::serve(

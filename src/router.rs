@@ -3,12 +3,13 @@ use crate::{
     catalog::Profile,
     events::{Event, Events},
     metrics::{LIMIT, Monitor, Report},
+    plan::{Transport, TurnLink},
     wire::{Prefix, cache_key, normalize},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use serde_json::Value;
 use std::{
     pin::Pin,
@@ -20,9 +21,22 @@ use std::{
 };
 
 pub type StreamBody = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct StreamInterrupted(String);
+
 #[async_trait]
 pub trait Inference: Send + Sync + 'static {
     async fn open(&self, request: Value) -> Result<StreamBody>;
+    async fn open_main(
+        &self,
+        request: Value,
+        _turn: &TurnLink,
+        _prefix: &Prefix,
+    ) -> Result<Transport> {
+        self.open(request).await.map(Transport::Http)
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -45,7 +59,7 @@ pub(crate) struct Prepared {
     pub prefix: Prefix,
 }
 pub(crate) struct Download {
-    stream: StreamBody,
+    stream: Transport,
     pub monitor: Monitor,
     pub prefix: Prefix,
     prev: Instant,
@@ -105,10 +119,18 @@ impl PublicSummary {
     }
 }
 impl Prepared {
+    #[cfg(test)]
     pub(crate) async fn open(self) -> Result<Download> {
+        self.open_for(None).await
+    }
+    pub(crate) async fn open_for(self, turn: Option<&TurnLink>) -> Result<Download> {
         let prepare = self.start.elapsed().as_millis() as u64;
-        let stream = self.source.open(self.body).await?;
-        let monitor = Monitor::new(self.start, prepare, self.note);
+        let stream = match turn {
+            Some(turn) => self.source.open_main(self.body, turn, &self.prefix).await?,
+            None => Transport::Http(self.source.open(self.body).await?),
+        };
+        let mut monitor = Monitor::new(self.start, prepare, self.note);
+        monitor.report.transfer = stream.transfer();
         let second = std::time::Duration::from_secs(1);
         let mut clock = tokio::time::interval_at(tokio::time::Instant::now() + second, second);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -129,23 +151,28 @@ impl Download {
         if self.monitor.complete() {
             return Ok(None);
         }
-        let next = loop {
-            tokio::select! {
-                biased;
-                _=self.clock.tick(),if main=>{
-                    let rate=(self.monitor.generated_bytes-self.last) as f64 / self.prev.elapsed().as_secs_f64().max(0.001);
-                    let _=events.send(Event::Activity(self.monitor.progress(rate)));
-                    self.last=self.monitor.generated_bytes;
-                    self.prev=Instant::now();
+        let next = {
+            // A UI tick must never cancel and restart Codex's pending
+            // websocket read. In particular that would reset its idle timer.
+            let read = self.stream.next();
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.clock.tick(), if main => {
+                        let elapsed = self.prev.elapsed().as_secs_f64().max(0.001);
+                        let rate = (self.monitor.generated_bytes - self.last) as f64 / elapsed;
+                        let _ = events.send(Event::Activity(self.monitor.progress(rate)));
+                        self.last = self.monitor.generated_bytes;
+                        self.prev = Instant::now();
+                    }
+                    item = &mut read => break item,
                 }
-                item=self.stream.next()=>break item
             }
         };
-        let Some(data) = next else {
-            self.monitor.finish()?;
-            return Ok(None);
-        };
-        let mut data = data?;
+        let mut data = next
+            .unwrap_or_else(|| Err(anyhow::anyhow!("流提前结束，未收到 response.completed")))
+            .map_err(|e| StreamInterrupted(format!("{e} · {}", self.monitor.interruption())))?;
         ensure!(
             data.len() <= 32 * 1024 * 1024
                 && self.monitor.report.bytes + data.len() as u64 <= 128 * 1024 * 1024,
@@ -171,6 +198,9 @@ impl Download {
             })
             .context("上游事件类型无效")?;
         self.monitor.observe(&event)?;
+        if self.monitor.complete() {
+            self.stream.complete(&event["response"]);
+        }
         if main {
             self.summary.observe(&event, events);
         }
@@ -194,21 +224,25 @@ impl Download {
 pub struct Router {
     account: String,
     source: Option<Arc<dyn Inference>>,
-    limit: usize,
+    limit: Option<usize>,
     spent: AtomicUsize,
     paused: AtomicBool,
 }
 impl Router {
-    pub fn new(account: &str, source: Option<Arc<dyn Inference>>, limit: usize) -> Self {
+    pub fn new(
+        account: &str,
+        source: Option<Arc<dyn Inference>>,
+        limit: impl Into<Option<usize>>,
+    ) -> Self {
         Self {
             account: account.into(),
             source,
-            limit,
+            limit: limit.into(),
             spent: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
         }
     }
-    pub fn counts(&self) -> (usize, usize) {
+    pub fn counts(&self) -> (usize, Option<usize>) {
         (self.spent.load(Ordering::SeqCst), self.limit)
     }
     pub fn reconnect(&self) {
@@ -220,11 +254,12 @@ impl Router {
             !self.paused.load(Ordering::SeqCst),
             "套餐共享额度受限，请核对用量后使用 /reconnect"
         );
-        ensure!(
-            self.counts().0 < self.limit,
-            "本进程的 ChatGPT 请求上限 {} 已达到",
-            self.limit
-        );
+        if let Some(max) = self.limit {
+            ensure!(
+                self.counts().0 < max,
+                "本进程的 ChatGPT 请求上限 {max} 已达到"
+            );
+        }
         Ok(())
     }
     pub(crate) fn note_failure(&self, message: &str) {
@@ -258,7 +293,9 @@ impl Router {
         self.available()?;
         self.spent
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                (used < self.limit).then(|| used + 1)
+                self.limit
+                    .is_none_or(|max| used < max)
+                    .then(|| used.saturating_add(1))
             })
             .map_err(|_| anyhow::anyhow!("本进程 ChatGPT 推理上限已达到"))?;
         Ok(())

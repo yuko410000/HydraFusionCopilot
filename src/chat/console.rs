@@ -173,7 +173,10 @@ impl Chat {
                 println!("{}", usage(&self.conversation.record));
                 if let Some(router) = services.router() {
                     let (used, max) = router.counts();
-                    println!("本进程 ChatGPT 请求 {used}/{max}");
+                    match max {
+                        Some(max) => println!("本进程 ChatGPT 请求 {used}/{max}"),
+                        None => println!("本进程 ChatGPT 请求 {used} 次"),
+                    }
                 }
             }
             "/sessions" => {

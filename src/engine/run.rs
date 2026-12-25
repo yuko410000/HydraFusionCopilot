@@ -8,7 +8,7 @@ use crate::{
     router::{Branch, Turn},
     storage::{self, Record},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use copilot_sdk::{Attachment, MessageOptions, session::Session};
 use std::{
     collections::HashMap,
@@ -184,12 +184,26 @@ impl Conversation {
                 _ => (),
             }
         }
+        // A transport break ends this generation, not the user's Copilot
+        // history. Disconnect before restoring the same SDK session on a
+        // later, explicit user message. Never re-submit a partial call.
+        let interrupted_session = if !compact
+            && !cancel.is_cancelled()
+            && result
+                .as_ref()
+                .is_err_and(|e| e.is::<crate::router::StreamInterrupted>())
+        {
+            self.native.as_ref().map(|(_, s)| s.id().to_string())
+        } else {
+            None
+        };
         if result.is_err() {
             if let Some((_, s)) = self.native.take() {
                 let _ = tokio::time::timeout(Duration::from_secs(4), s.abort()).await;
                 let _ = s.disconnect().await;
             }
             if !compact
+                && interrupted_session.is_none()
                 && self
                     .record
                     .history
@@ -198,6 +212,8 @@ impl Conversation {
                     .is_some_and(|key| key.starts_with(source.id()))
             {
                 self.record.history.native_session = None;
+                self.record.native_usage = None;
+                self.record.native_context = None;
             }
         }
         let now = storage::now();
@@ -233,7 +249,7 @@ impl Conversation {
                 self.record.github_last = Some(report.clone());
             }
         }
-        if let Ok(native_id) = &result
+        if let Some(native_id) = result.as_ref().ok().or(interrupted_session.as_ref())
             && !compact
         {
             self.record.history.push(
@@ -244,13 +260,21 @@ impl Conversation {
                     source: source.id().into(),
                     model: p.selected.model,
                     time: now,
-                    incomplete,
+                    incomplete: incomplete || interrupted_session.is_some(),
+                    interrupted: interrupted_session.is_some(),
                 },
                 native_id.clone(),
             );
         }
         self.record.save(&self.services.root)?;
-        result?;
+        result.map_err(|error| {
+            if interrupted_session.is_some() {
+                let detail = format!("{error}。已保留 Copilot 会话，可在本会话发送“继续”。");
+                error.context(detail)
+            } else {
+                error
+            }
+        })?;
         ensure!(
             !incomplete,
             "{} 已保留本次 Copilot 会话，未自动重试。",
@@ -340,13 +364,26 @@ impl Conversation {
                 self.branch.prefix.clone(),
             )?);
         }
+        let mut rx = session.subscribe();
         if prompt.trim() == "/compact" {
             let _ = events.send(Event::Activity("Copilot 正在压缩上下文".into()));
-            let result =
-                tokio::time::timeout(Duration::from_secs(1800), session.rpc().history().compact())
-                    .await
-                    .context("Copilot 压缩超时")?
-                    .map_err(|_| anyhow::anyhow!("Copilot 无法生成压缩摘要"))?;
+            self.record.native_usage = None;
+            let compact = async { session.rpc().history().compact().await };
+            tokio::pin!(compact);
+            let mut live = true;
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    event = rx.recv(), if live => match event {
+                        Ok(e) if e.event_type == "session.usage_info" && e.agent_id.as_deref().is_none_or(str::is_empty) => {
+                            observe_usage(e.data, &mut self.record, events);
+                        }
+                        Ok(_) => (),
+                        Err(_) => live = false,
+                    },
+                    result = &mut compact => break result,
+                }
+            }.map_err(|_| anyhow::anyhow!("Copilot 无法生成压缩摘要"))?;
             if source == Source::Copilot {
                 turn.submitted += 1;
             }
@@ -362,7 +399,6 @@ impl Conversation {
             update_context(session, &mut self.record).await;
             return Ok(session.id().to_string());
         }
-        let mut rx = session.subscribe();
         let start = Instant::now();
         let mut last_message = String::new();
         let mut calls = HashMap::new();
@@ -370,8 +406,11 @@ impl Conversation {
         // here: patches and command lines can be large and sensitive.
         let mut inputs = HashMap::new();
         let mut thinking = false;
+        // Keep Copilot's own correlated completion (including tools and
+        // background work). A long productive turn has no wall-clock cap.
+        // User cancellation and the transport idle timeout remain independent.
         let message = MessageOptions::new(prompt)
-            .with_wait_timeout(Duration::from_secs(1800))
+            .with_wait_timeout(Duration::MAX)
             .with_attachments(attachments);
         let request = session.send_and_wait(message);
         tokio::pin!(request);
@@ -384,15 +423,13 @@ impl Conversation {
         let mut summarizing = false;
         let mut empty_turn = false;
         let mut response = None;
-        let deadline = tokio::time::sleep(Duration::from_secs(1800));
-        tokio::pin!(deadline);
         let result = loop {
             tokio::select! {
                 biased;
-                _=&mut deadline=>bail!("Copilot 会话等待超时，未切换订阅"),
                 event=rx.recv(),if live=>{
                     let Ok(e)=event else{live=false; summarizing=false; if let Some(r)=response.take(){break r;} continue;};
                     let data=e.data;
+                    let root = e.agent_id.as_deref().is_none_or(str::is_empty);
                     let id=data["toolCallId"].as_str().unwrap_or_default().to_string();
                     let elapsed=start.elapsed().as_millis() as u64;
                     match e.event_type.as_str(){
@@ -407,21 +444,22 @@ impl Conversation {
                                 else {"Copilot 已完成上下文压缩"};
                             let _=events.send(Event::Activity(message.into()));
                         }
-                        "session.error" if data["errorCode"]=="empty_turn"=>empty_turn=true,
-                        "assistant.message_delta" if e.agent_id.is_none()=>{
+                        "session.usage_info" if root=>observe_usage(data, &mut self.record, events),
+                        "session.error" if root && data["errorCode"]=="empty_turn"=>empty_turn=true,
+                        "assistant.message_delta" if root=>{
                             if let Some(text)=data["deltaContent"].as_str().filter(|s|!s.is_empty()){
                                 turn.answer.push_str(text);
                                 let _=events.send(Event::Text(text.to_owned()));
                             }
                         }
-                        "assistant.message" if e.agent_id.is_none()=>last_message=data["content"].as_str().unwrap_or_default().to_string(),
-                        "assistant.reasoning_delta" if source==Source::Copilot && e.agent_id.is_none() && !thinking=>{
+                        "assistant.message" if root=>last_message=data["content"].as_str().unwrap_or_default().to_string(),
+                        "assistant.reasoning_delta" if source==Source::Copilot && root && !thinking=>{
                             // Copilot owns the model. Display its activity,
                             // without guessing a vendor's raw reasoning format.
                             thinking=true;
                             let _=events.send(Event::Thinking);
                         }
-                        "assistant.reasoning" if source==Source::Copilot && e.agent_id.is_none() && thinking=>{
+                        "assistant.reasoning" if source==Source::Copilot && root && thinking=>{
                             thinking=false;
                             let _=events.send(Event::ThinkingDone);
                         }
@@ -446,7 +484,7 @@ impl Conversation {
                             turn.tool_ms+=ms;
                             let _=events.send(Event::ToolEnd{id,ok:data["success"]==true,ms});
                         }
-                        "assistant.usage" if e.agent_id.is_none()=>{
+                        "assistant.usage" if root=>{
                             if let Some(n)=data["maxPromptTokens"].as_u64(){
                                 self.record.confirmed_budget=Some(n);
                                 let _=events.send(Event::Budget(n));
@@ -458,7 +496,7 @@ impl Conversation {
                             let ms=|key:&str|data[key].as_f64().filter(|v|v.is_finite() && *v>=0.).map(|v|v.round() as u64);
                             let report=Report{tokens,total_ms:ms("duration").unwrap_or_default(),first_text_ms:ms("outputTtftMs"),
                                 first_delta_ms:ms("timeToFirstTokenMs"),prefix:"GitHub Copilot · SDK 上报".into(),..Default::default()};
-                            let _=events.send(Event::Usage{session:session.id().to_string(),report:Box::new(report.clone())});
+                            let _=events.send(Event::Usage{session:session.id().to_string(),main:true,report:Box::new(report.clone())});
                             turn.reports.push(report);
                         }
                         _=>{}
@@ -507,6 +545,18 @@ impl Conversation {
         }
         update_context(session, &mut self.record).await;
         Ok(session.id().to_string())
+    }
+}
+
+fn observe_usage(data: serde_json::Value, record: &mut Record, events: &Events) {
+    if let Ok(info) =
+        serde_json::from_value::<copilot_sdk::session_events::SessionUsageInfoData>(data)
+        && info.token_limit > 0
+        && info.current_tokens >= 0
+        && info.messages_length >= 0
+    {
+        record.native_usage = Some(info.clone());
+        let _ = events.send(Event::Context(info));
     }
 }
 

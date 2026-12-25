@@ -323,12 +323,26 @@ async fn websocket_models_permissions_reconnect_and_cancel() -> Result<()> {
                 .any(|a| a["part"]["content"] == "confirmed" || a["content"] == "confirmed")
         );
         eprintln!("two approved edits confirmed on disk · final text received");
+        {
+            let requests = fake.log.lock();
+            let completed = fake.completed.lock();
+            for i in [1, 2] {
+                let delta =
+                    crate::plan::simulated_delta(&requests[i], &completed[i], &requests[i + 1])
+                        .context("SDK patch replay was not incremental")?;
+                assert_eq!(delta.len(), 1);
+                assert_eq!(delta[0]["type"], "custom_tool_call_output");
+            }
+        }
         let usage = seen
             .iter()
             .rev()
             .find(|v| v["type"] == "chat/usage")
             .context("no usage report")?;
         let latest = &usage["usage"]["_meta"]["vscode.modelCall"];
+        assert_eq!(usage["usage"]["inputTokens"], 2000);
+        assert_eq!(usage["usage"]["cacheReadTokens"], 1280);
+        assert_eq!(usage["usage"]["outputTokens"], 40);
         assert_eq!(latest["schemaVersion"], 1);
         assert_eq!(latest["outputTokens"], 40);
         assert!(latest["durationMs"].as_u64().is_some_and(|x| x > 0));
@@ -361,6 +375,27 @@ async fn websocket_models_permissions_reconnect_and_cancel() -> Result<()> {
         ws.close(None).await?;
         let (mut ws, _) = connect_async(&url).await?;
         let restored=call(&mut ws,"reconnect",json!({"channel":root_uri,"clientId":"offline","subscriptions":[root_uri,session,chat],"lastSeenServerSeq":0})).await?;
+        let info = &restored["snapshots"][1]["state"]["_meta"]["copilot.usageInfo"];
+        eprintln!("SDK context on reconnect · {info}");
+        assert_eq!(info["tokenLimit"], 855616);
+        assert!(
+            info["currentTokens"]
+                .as_u64()
+                .is_some_and(|v| v > 0 && v < 855616)
+        );
+        assert!(info["messagesLength"].as_u64().is_some_and(|v| v > 0));
+        let saved = service
+            .records()?
+            .into_iter()
+            .find(|r| r.history.native_session.is_some())
+            .context("missing persisted SDK session")?;
+        assert_eq!(&serde_json::to_value(saved.native_usage)?, info);
+        let restored_usage = &restored["snapshots"][2]["state"]["turns"][1]["usage"];
+        assert_eq!(restored_usage["inputTokens"], 2000);
+        assert_eq!(
+            restored_usage["_meta"]["turnTokenTotals"][0]["inputTokens"],
+            6000
+        );
         assert_eq!(
             restored["snapshots"][2]["state"]["turns"]
                 .as_array()

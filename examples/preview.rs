@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
     for path in [&workspace, &profile.join("User"), &ext, &state] {
         fs::create_dir_all(path)?;
     }
-    let svc = Arc::new(Services::new(&state, &workspace, Some(auth), 50));
+    let svc = Arc::new(Services::new(&state, &workspace, Some(auth), None));
     let (plan, gh) = tokio::join!(svc.catalog(Source::ChatGpt), svc.catalog(Source::Copilot));
     let plan = plan?;
     eprintln!(

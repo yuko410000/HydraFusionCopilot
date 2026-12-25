@@ -144,6 +144,9 @@ pub struct Record {
     pub last_prefix: Option<crate::wire::Prefix>,
     #[serde(default)]
     pub native_context: Option<NativeContext>,
+    /// Exact numeric SDK snapshot for reconnecting after a host restart.
+    #[serde(default)]
+    pub native_usage: Option<copilot_sdk::session_events::SessionUsageInfoData>,
     pub confirmed_budget: Option<u64>,
     #[serde(default)]
     pub history: crate::history::History,
@@ -191,6 +194,7 @@ impl Record {
             last_prefix: None,
             confirmed_budget: None,
             native_context: None,
+            native_usage: None,
             history: Default::default(),
             plan_account: None,
             github_account: None,

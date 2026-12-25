@@ -36,12 +36,18 @@ impl Host {
         let mut title = "新会话".to_string();
         let mut model = None;
         let mut modified = now();
+        let mut meta = json!({});
         if let Some(r) = &record {
             let (source, p) = self.services.selected(r)?;
             model = Some(json!({"id":label(source,&p.selected.model),"config":{
                 "thinkingLevel":p.selected.effort,"contextSize":p.selected.context}}));
             if let Some(first) = r.history.visible.first() {
                 title = short_title(&first.prompt);
+            }
+            if r.history.native_session.is_some()
+                && let Some(info) = &r.native_usage
+            {
+                meta["copilot.usageInfo"] = serde_json::to_value(info)?;
             }
             for pair in &r.history.visible {
                 used.insert(pair.id.clone());
@@ -51,7 +57,14 @@ impl Host {
                     parts.push(json!({"kind":"markdown","id":format!("part-{}",pair.id),"content":pair.answer}));
                 }
                 if pair.incomplete {
-                    parts.push(json!({"kind":"error","error":{"errorType":"provider","message":crate::metrics::EMPTY_TURN}}));
+                    let message = if pair.interrupted {
+                        "订阅流中断，未自动重试。已保留 Copilot 会话，可发送“继续”。"
+                    } else {
+                        crate::metrics::EMPTY_TURN
+                    };
+                    parts.push(
+                        json!({"kind":"error","error":{"errorType":"provider","message":message}}),
+                    );
                 }
                 turns.push(json!({"id":pair.id,"startedAt":modified,
                     "message":{"text":pair.prompt,"origin":{"kind":"user"},"model":{"id":format!("{}:{}",pair.source,pair.model)}},
@@ -72,6 +85,7 @@ impl Host {
             id.into(),
             Room {
                 chat,
+                meta,
                 summary: summary.clone(),
                 model,
                 record,
@@ -114,7 +128,7 @@ impl Host {
             let id = id_for(channel, "session")?;
             let room = store.rooms.get(id).context("找不到会话")?;
             let summary = &room.summary;
-            json!({"title":summary["title"],"provider":PROVIDER,"workingDirectories":[self.dir],
+            json!({"title":summary["title"],"provider":PROVIDER,"workingDirectories":[self.dir],"_meta":room.meta,
                 "status":summary["status"],"lifecycle":"ready","activeClients":[],"defaultChat":uri("chat",id),
                 "chats":[{"resource":uri("chat",id),"title":summary["title"],"status":summary["status"],
                     "activity":room.chat.activity,"modifiedAt":summary["modifiedAt"]}],
@@ -185,6 +199,42 @@ impl Host {
             );
         }
         self.chat_locked(&mut store, id, action, None)
+    }
+    /// VS Code observes session metadata both live and on reconnect. AHP
+    /// replaces the complete metadata object, so preserve unrelated keys.
+    pub(super) fn context(
+        &self,
+        id: &str,
+        turn: &str,
+        info: Option<copilot_sdk::session_events::SessionUsageInfoData>,
+    ) -> Result<()> {
+        let mut store = self.store.lock();
+        let room = store.rooms.get_mut(id).context("未知会话")?;
+        if !room
+            .active
+            .as_ref()
+            .is_some_and(|a| a.id == turn && !a.cancel.is_cancelled())
+        {
+            return Ok(());
+        }
+        let key = "copilot.usageInfo";
+        let mut meta = room.meta.clone();
+        if let Some(info) = info {
+            meta[key] = serde_json::to_value(info)?;
+        } else if let Some(map) = meta.as_object_mut() {
+            map.remove(key);
+        }
+        if meta != room.meta {
+            room.meta = meta.clone();
+            self.emit_locked(
+                &mut store,
+                &uri("session", id),
+                json!({"type":"session/metaChanged","_meta":meta}),
+                None,
+                None,
+            );
+        }
+        Ok(())
     }
     pub(super) fn status(&self, id: &str, status: u32) {
         let mut store = self.store.lock();

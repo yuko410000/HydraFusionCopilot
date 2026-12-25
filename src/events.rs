@@ -25,8 +25,12 @@ pub enum Event {
     Activity(String),
     Usage {
         session: String,
+        main: bool,
         report: Box<Report>,
     },
+    /// Numeric SDK snapshot for the current root conversation, never an
+    /// aggregate of previously billed model calls.
+    Context(copilot_sdk::session_events::SessionUsageInfoData),
     Budget(u64),
 }
 pub fn generating(name: &str, bytes: usize, ms: u64) -> String {

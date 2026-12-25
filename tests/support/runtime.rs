@@ -285,6 +285,28 @@ async fn native_execution_isolation_and_recovery() -> Result<()> {
         Record::load(home.path(), &id, account)?.selection.context,
         272000
     );
+    // A completed tool followed by a broken response must not be run
+    // again. The next user action should resume the same native session.
+    let marker = cwd.path().join("recovery.txt");
+    std::fs::write(&marker, "BEFORE-STREAM-BREAK")?;
+    fake.next([Answer::View(marker.display().to_string()), Answer::Broken]);
+    let n = fake.log.lock().len();
+    let failure = send(&mut a, "check-recovery-file").await.unwrap_err();
+    assert!(failure.to_string().contains("已保留 Copilot 会话"), "{failure}");
+    assert_eq!(fake.log.lock().len(), n + 2);
+    a.close().await;
+    drop(a);
+    let restored = Record::load(home.path(), &id, account)?;
+    assert!(restored.history.visible.last().unwrap().interrupted);
+    assert_eq!(restored.history.native_session, old);
+    std::fs::write(&marker, "MUST-NOT-REREAD")?;
+    let mut a = open(restored)?;
+    assert_eq!(send(&mut a, "continue now").await?, 1);
+    assert_eq!(a.record.history.native_session, old);
+    let continued = fake.log.lock().last().unwrap()["input"].to_string();
+    assert!(continued.contains("BEFORE-STREAM-BREAK"));
+    assert!(!continued.contains("MUST-NOT-REREAD"));
+    assert_eq!(continued.matches("check-recovery-file").count(), 1);
     for err in [
         Answer::Error("HTTP 400 · reasoning.effort"),
         Answer::Broken,

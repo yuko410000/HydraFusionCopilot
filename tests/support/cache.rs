@@ -255,6 +255,11 @@ async fn utf8_chunks_tool_deltas_and_missing_termination() -> Result<()> {
 #[tokio::test]
 async fn no_hidden_retry_or_prefix_commit_on_failure() -> Result<()> {
     let fake = Arc::new(Fake::default());
+    let unlimited = Router::new("local", Some(fake.clone()), None);
+    for _ in 0..60 {
+        unlimited.reserve()?;
+    }
+    assert_eq!(unlimited.counts(), (60, None));
     let router = Router::new("local", Some(fake.clone()), 2);
     let p = models()?[0].profile("128k", "low")?;
     let mut b = Branch {

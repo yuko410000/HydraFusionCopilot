@@ -28,6 +28,7 @@ pub enum Answer {
     Summarized(&'static str),
     Commentary(&'static str),
     View(String),
+    NarratedView(String),
     Patch(String),
     SparsePatch(String),
     Slow,
@@ -37,6 +38,7 @@ pub enum Answer {
 #[derive(Default)]
 pub struct Fake {
     pub log: Mutex<Vec<Value>>,
+    pub completed: Mutex<Vec<Vec<Value>>>,
     queue: Mutex<VecDeque<Answer>>,
     pub waiting: Arc<Notify>,
 }
@@ -62,7 +64,8 @@ impl Inference for Fake {
         if matches!(what, Answer::SparseText(_)) {
             tokio::time::sleep(Duration::from_millis(12)).await;
         }
-        let summarized = matches!(what, Answer::Summarized(_) | Answer::SparsePatch(_));
+        let narrated = matches!(what, Answer::NarratedView(_));
+        let summarized = narrated || matches!(what, Answer::Summarized(_) | Answer::SparsePatch(_));
         let commentary = matches!(what, Answer::Commentary(_));
         let (start, delta, end, item) = match what {
             Answer::Text(text)
@@ -74,7 +77,7 @@ impl Inference for Fake {
                 json!({"type":"response.output_text.done","output_index":0,"content_index":0,"item_id":mid,"text":text}),
                 json!({"id":mid,"type":"message","role":"assistant","content":[{"type":"output_text","text":text}],"status":"completed"}),
             ),
-            Answer::View(path) => {
+            Answer::View(path) | Answer::NarratedView(path) => {
                 let args = json!({"path":path}).to_string();
                 (
                     json!({"type":"function_call","namespace":"functions","id":mid,"name":"view","arguments":"","call_id":call,"status":"in_progress"}),
@@ -133,10 +136,30 @@ impl Inference for Fake {
             events[4]["item"]["phase"] = "commentary".into();
             events[5]["response"]["output"][0]["phase"] = "commentary".into();
         }
+        if narrated {
+            for event in &mut events[1..] {
+                if event.get("output_index").is_some() {
+                    event["output_index"] = 1.into();
+                }
+            }
+            let key = format!("msg_note_{id}");
+            let note = "I will check the example.";
+            let item = json!({"id":key,"type":"message","role":"assistant","status":"completed","phase":"commentary","content":[{"type":"output_text","text":note,"annotations":[],"logprobs":[]}]});
+            events.last_mut().unwrap()["response"]["output"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, item.clone());
+            events.splice(1..1, [
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","id":key,"status":"in_progress","phase":"commentary","content":[]}}),
+                json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":key,"delta":note}),
+                json!({"type":"response.output_text.done","output_index":0,"content_index":0,"item_id":key,"text":note}),
+                json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            ]);
+        }
         if summarized {
             for next in &mut events[1..] {
-                if next.get("output_index").is_some() {
-                    next["output_index"] = 1.into();
+                if let Some(index) = next["output_index"].as_u64() {
+                    next["output_index"] = (index + 1).into();
                 }
             }
             let key = format!("rs_{id}");
@@ -154,6 +177,12 @@ impl Inference for Fake {
                 json!({"type":"response.output_item.done","output_index":0,"item":rs})
             ]);
         }
+        self.completed.lock().push(
+            events.last().unwrap()["response"]["output"]
+                .as_array()
+                .unwrap()
+                .clone(),
+        );
         if sparse {
             events.last_mut().unwrap()["response"]["output"] = json!([]);
         }

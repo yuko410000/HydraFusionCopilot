@@ -64,7 +64,7 @@ impl PermissionHandler for Fixture {
 impl Fixture {
     /// Preserve the SDK's call IDs and tool order but never upload a system
     /// prompt, path, attachment, or tool result from the test machine.
-    async fn sequence(&self, n: usize, mut body: Value) -> Result<StreamBody> {
+    fn sequence(&self, n: usize, mut body: Value) -> Result<Value> {
         ensure!(n <= 2, "unexpected extra request");
         let tools = body["tools"][0]["tools"].as_array().context("no tools")?;
         ensure!(
@@ -119,16 +119,30 @@ impl Fixture {
         }
         body["input"] = Value::Array(fixed);
         body.as_object_mut().unwrap().remove("instructions");
-        self.plan.open(body).await
+        Ok(body)
     }
 }
 
 #[async_trait::async_trait]
 impl Inference for Fixture {
+    async fn open_main(
+        &self,
+        body: Value,
+        link: &crate::plan::TurnLink,
+        _: &crate::wire::Prefix,
+    ) -> Result<crate::plan::Transport> {
+        if !self.all_live {
+            return self.open(body).await.map(crate::plan::Transport::Http);
+        }
+        let index = self.count.fetch_add(1, Ordering::SeqCst);
+        let fixed = self.sequence(index, body)?;
+        let prefix = crate::wire::Prefix::new(&fixed);
+        self.plan.open_main(fixed, link, &prefix).await
+    }
     async fn open(&self, mut body: Value) -> Result<StreamBody> {
         let n = self.count.fetch_add(1, Ordering::SeqCst);
         if self.all_live {
-            return self.sequence(n, body).await;
+            return self.plan.open(self.sequence(n, body)?).await;
         }
         let fake = Fake::default();
         if n == 0 {
@@ -254,6 +268,17 @@ async fn run(all_live: bool) -> Result<()> {
             }
         }
         let r = result?;
+        if all_live {
+            ensure!(
+                r.reports.len() == 3
+                    && r.reports.iter().enumerate().all(|(i, r)| r
+                        .transfer
+                        .as_ref()
+                        .is_some_and(|x| x.incremental == (i > 0)
+                            && x.sent_items == if i == 0 { 2 } else { 1 })),
+                "expected one full and two incremental Codex requests"
+            );
+        }
         ensure!(
             r.answer.trim() == "OK" && edits == 2 && f.count.load(Ordering::SeqCst) == 3,
             "unexpected edit sequence"

@@ -49,6 +49,11 @@ impl Prefix {
     pub(crate) fn input_digest(&self) -> String {
         digest(self.items.as_flattened())
     }
+    pub(crate) fn prior_len(&self, old: &Self) -> Option<usize> {
+        self.items
+            .starts_with(&old.items)
+            .then_some(old.items.len())
+    }
     pub fn explain(&self, old: Option<&Self>) -> String {
         let Some(old) = old else {
             return "暂无上一轮前缀可比较".into();

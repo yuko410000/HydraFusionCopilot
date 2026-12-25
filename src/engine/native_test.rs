@@ -234,6 +234,118 @@ async fn authenticated_runtime_offline_inference() -> Result<()> {
     result?
 }
 
+/// Observe the official SDK's treatment of local tool images without sending
+/// any image, prompt or file to a remote model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires only SDK account metadata, model requests intercepted in memory"]
+async fn native_image_history() -> Result<()> {
+    if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("metadata-only") {
+        return Ok(());
+    }
+    use base64::Engine;
+    let home = tempfile::tempdir()?;
+    let cwd = tempfile::tempdir()?;
+    let image = cwd.path().join("pixel.png");
+    let text = cwd.path().join("marker.txt");
+    std::fs::write(&image,base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")?)?;
+    std::fs::write(&text, "ONLY-TOOL-READ")?;
+    std::fs::write(cwd.path().join("unopened.txt"), "NEVER-SUBMIT-THIS-MARKER")?;
+    let fake = Arc::new(Fake::default());
+    let models = models()?;
+    let profile = models[0].profile("872k", "low")?;
+    let s = Arc::new(Services::offline(
+        home.path(),
+        cwd.path(),
+        models,
+        fake.clone(),
+        8,
+    ));
+    let mut t = Terminal::new(cwd.path().canonicalize()?, true);
+    t.interactive = false;
+    let mut c = Conversation::open(
+        s.clone(),
+        s.new_record(Source::ChatGpt, &profile)?,
+        Controls {
+            interactive: true,
+            permissions: Arc::new(t),
+            input: None,
+            integration: Integration {
+                available_tools: Some(vec!["view".into()]),
+                ..Default::default()
+            },
+        },
+    )?;
+    let run = async {
+        fake.next([
+            Answer::NarratedView(image.display().to_string()),
+            Answer::View(text.display().to_string()),
+            Answer::Text("CHECKED"),
+            Answer::Text("DONE"),
+        ]);
+        for prompt in ["check pixel.png and marker.txt", "finish"] {
+            c.send(
+                prompt,
+                vec![],
+                events::channel().0,
+                CancellationToken::new(),
+            )
+            .await?;
+        }
+        c.close().await;
+        let bodies = fake.log.lock();
+        ensure!(bodies.len() == 4, "expected four calls");
+        let outputs = fake.completed.lock();
+        for i in [0, 1] {
+            let delta = crate::plan::simulated_delta(&bodies[i], &outputs[i], &bodies[i + 1])
+                .context("SDK image replay was not incremental")?;
+            ensure!(
+                delta.len() == 1 && delta[0]["type"] == "function_call_output",
+                "expected only the latest tool result"
+            );
+            ensure!(
+                delta[0].to_string().contains("data:image/") == (i == 0),
+                "image should be sent only on the first tool result"
+            );
+        }
+        for (index, b) in bodies.iter().enumerate() {
+            let input = &b["input"];
+            let raw = input.to_string();
+            ensure!(
+                !raw.contains("NEVER-SUBMIT-THIS-MARKER"),
+                "unrequested file read"
+            );
+            let images = raw.matches("data:image/").count();
+            let marker = raw.matches("ONLY-TOOL-READ").count();
+            eprintln!(
+                "SDK call {} · images {images} · read results {marker} · body {} B",
+                index + 1,
+                b.to_string().len()
+            );
+            for item in input
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|i| i.to_string().contains("data:image/"))
+            {
+                eprintln!(
+                    "image carrier {} · role {} · id present {}",
+                    item["type"],
+                    item["role"],
+                    item["call_id"].is_string()
+                );
+            }
+            ensure!(
+                images == usize::from(index > 0) && marker == usize::from(index > 1),
+                "SDK tool history has changed"
+            );
+        }
+        Ok(())
+    };
+    let result = tokio::time::timeout(Duration::from_secs(110), run).await;
+    s.shutdown().await;
+    result?
+}
+
 /// Preserve the native tool protocol and sequencing, replacing any auto-added
 /// machine or editor context with a fixed synthetic test before transmission.
 struct SampleOnly {
