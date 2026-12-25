@@ -129,6 +129,46 @@ fn denied() -> CopilotHttpResponse {
         Box::pin(futures::stream::once(async move { Ok(body) })),
     )
 }
+
+/// One isolated, validated Fusion phase. The example owns the routing
+/// decision and all restrictions. Reuse the normal subscription adapter
+/// and keep its lease alive until Runtime has consumed the complete stream.
+#[cfg(feature = "fusion-probe")]
+pub async fn probe_stage(
+    router: Arc<Router>,
+    profile: &Profile,
+    request: CopilotHttpRequest,
+    ctx: &CopilotRequestContext,
+) -> Result<CopilotHttpResponse> {
+    use futures::StreamExt;
+    let session = ctx.session_id.as_deref().context("missing session")?;
+    let invocation = ctx
+        .agent_invocation_id
+        .as_deref()
+        .context("missing invocation")?;
+    ensure!(request.method == "POST" && profile.selected.model.starts_with("gpt-"));
+    let url = Url::parse(&request.url)?;
+    ensure!(native(&url) && matches!(url.path(), "/responses" | "/v1/responses"));
+    let adapter = Arc::new(Adapter::default());
+    let (tx, _) = crate::events::channel();
+    let lease = adapter.bind(
+        session,
+        &format!("{session}/{invocation}"),
+        profile,
+        router,
+        tx,
+        None,
+    )?;
+    let mut response = adapter.send_request(request, ctx).await?;
+    let mut body = response.body;
+    response.body = Box::pin(async_stream::stream! {
+        let _keep_alive = lease;
+        while let Some(chunk) = body.next().await {
+            yield chunk;
+        }
+    });
+    Ok(response)
+}
 impl Active {
     fn fail(&self, error: anyhow::Error) {
         self.router.note_failure(&error.to_string());

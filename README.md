@@ -83,4 +83,6 @@ cargo test --locked
 
 首次引导会获取并核对两份上游源码、应用最小补丁及安装独立 Runtime。默认单元测试无需登录和付费推理。需要外部账户的验证须明确启用。
 
+本地实验分支另有 [Fusion 路由和双模型交接验证](docs/FUSION-PROBE.md)。它独立于 CLI 和 VS Code 入口，未随 V0.0.1 试用包发布。
+
 [设计与数据流](docs/Copilot-Codex-Cli-V0.0.1.md) · [兼容范围和排错](docs/COMPATIBILITY.md) · [上游版本与升级](docs/UPSTREAM.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [MIT 许可](LICENSE)

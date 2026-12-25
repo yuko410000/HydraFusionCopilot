@@ -1,0 +1,765 @@
+//! Experimental Fusion Max boundary probe. Never used by normal sessions.
+//! The optional plan lookup uses the existing account's public model catalog.
+//! No credentials or account identifiers are passed between providers.
+use anyhow::{Result, ensure};
+use clap::Parser;
+use copilot_codex_cli::{
+    auth,
+    engine::{Services, Source},
+    storage,
+};
+use copilot_sdk::{
+    copilot_request_handler::forward_http,
+    handler::{PermissionHandler, PermissionResult},
+    *,
+};
+use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+#[cfg(feature = "fusion-probe")]
+#[path = "fusion/stages.rs"]
+mod stages;
+
+#[path = "fusion/request.rs"]
+mod request;
+#[path = "fusion/route.rs"]
+mod route;
+
+const DRAFT: &str = "gpt-6.2-sol";
+const JUDGE: &str = "gpt-6-luna";
+
+#[derive(Parser)]
+struct Args {
+    /// On a native retry, report only the unavailable model ID and status.
+    #[arg(long,requires="gpt_only",conflicts_with_all=["prompt_policy","reject_plan","control","observe"])]
+    retry_unavailable: bool,
+    /// Fixed tasks for comparing native workflow selection (routing only).
+    #[arg(long,requires="route_only",value_parser=["review","refactor","race","tests"],conflicts_with="control")]
+    scenario: Option<String>,
+    /// Run the length-matched neutral control or request only Sol.
+    #[arg(long,requires_all=["route_only","gpt_only"],value_parser=["neutral","sol"],conflicts_with="prompt_policy")]
+    control: Option<String>,
+    /// Apply the session model policy after creation, through the live SDK RPC.
+    #[arg(long, requires_all=["route_only","gpt_only"])]
+    dynamic_policy: bool,
+    /// State the permitted models in the synthetic user task. No model calls.
+    #[arg(long, requires_all=["route_only","gpt_only"])]
+    prompt_policy: bool,
+    /// Reject non-subscription plans before Runtime can start any phase.
+    /// Observe up to three native route requests, never run inference.
+    #[arg(long,value_enum,requires_all=["route_only","gpt_only"])]
+    reject_plan: Option<route::Refusal>,
+    /// Resolve a real route, then accept only validated subscription GPT phases.
+    /// Requires --features fusion-probe. "chatgpt" and "review-chatgpt" spend
+    /// plan credits. The review modes only permit one Sol draft and one Luna
+    /// judgment, with any conditional repair blocked locally.
+    #[arg(long, value_parser=["fixture","review-fixture","chatgpt","review-chatgpt"], conflicts_with_all=["reference","one_turn","observe","route_only","astra_only"])]
+    stages: Option<String>,
+    /// Maximum number of actual subscription calls for this isolated canary.
+    #[arg(long, value_parser=clap::value_parser!(u8).range(1..=3),default_value="3")]
+    max_calls: u8,
+    /// SDK tier, without relying on a private routing policy identifier.
+    #[arg(long,default_value="max",value_parser=["max","high","standard"])]
+    tier: String,
+    /// Compare the unmodified GitHub catalog, with inference always blocked.
+    #[arg(long,requires="route_only",conflicts_with_all=["gpt_only","astra_only"])]
+    reference: bool,
+    /// Restrict the SDK session to Astra.
+    #[arg(long, conflicts_with = "gpt_only")]
+    astra_only: bool,
+    /// Use only the GPT IDs enabled by both the ChatGPT plan and Runtime.
+    #[arg(long, conflicts_with = "one_turn")]
+    gpt_only: bool,
+    /// Observe a synthetic turn, denying every intercepted non-GET locally.
+    #[arg(long, conflicts_with = "one_turn")]
+    observe: bool,
+    /// Observe native routing and any native retries. Block all inference.
+    #[arg(long, conflicts_with_all = ["observe", "one_turn"])]
+    route_only: bool,
+    /// Original GitHub-only canary. Can spend Copilot credits.
+    #[arg(long)]
+    one_turn: bool,
+}
+async fn plan_models(
+    args: &Args,
+    cwd: &std::path::Path,
+) -> Result<Vec<copilot_codex_cli::catalog::Model>> {
+    if !args.gpt_only && args.stages.is_none() {
+        return Ok(Vec::new());
+    }
+    let account = auth::Auth::new(&storage::home()?, "default", auth::client()?)?;
+    let state = tempfile::tempdir()?;
+    let service = Services::new(state.path(), cwd, Some(account), Some(0));
+    let ids = service.catalog(Source::ChatGpt).await.map(|catalog| {
+        catalog
+            .models
+            .iter()
+            .filter(|m| m.tools && m.slug.starts_with("gpt-"))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    service.shutdown().await;
+    let ids = ids?;
+    ensure!(!ids.is_empty(), "no compatible GPT models");
+    Ok(ids)
+}
+
+fn label(v: &str) -> &str {
+    if !v.is_empty()
+        && v.len() <= 72
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        v
+    } else {
+        "-"
+    }
+}
+fn tag(v: &Value) -> &str {
+    label(v.as_str().unwrap_or_default())
+}
+fn stamp(s: &str) -> String {
+    copilot_codex_cli::wire::digest(s)[..12].to_string()
+}
+
+fn names(text: &str) -> BTreeSet<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !".-_".contains(c))
+        .filter(|s| {
+            s.len() < 48
+                && ["gpt-", "claude-", "gemini-", "mai-", "qwen", "grok-"]
+                    .iter()
+                    .any(|p| s.starts_with(p))
+        })
+        .collect()
+}
+
+// Report only model IDs and coarse validation categories. The actual
+// request, response and server-provided error messages stay private.
+fn validation(detail: &str) {
+    let lower = detail.to_ascii_lowercase();
+    let tags: Vec<_> = [
+        "unavailable",
+        "invalid",
+        "not allowed",
+        "missing",
+        "policy",
+        "quota",
+        "denied",
+        "unsupported",
+    ]
+    .into_iter()
+    .filter(|w| lower.contains(w))
+    .collect();
+    println!("validation tags={tags:?} models={:?}", names(&lower));
+}
+struct Deny;
+#[async_trait::async_trait]
+impl PermissionHandler for Deny {
+    async fn handle(
+        &self,
+        _: SessionId,
+        _: RequestId,
+        _: PermissionRequestData,
+    ) -> PermissionResult {
+        PermissionResult::user_not_available()
+    }
+}
+#[derive(Default)]
+struct Observe {
+    routes: route::Routes,
+    sample: String,
+    retry_unavailable: bool,
+    #[cfg(feature = "fusion-probe")]
+    stages: Option<stages::Stages>,
+    left: AtomicUsize,
+    github_inference: bool,
+    session: parking_lot::Mutex<Option<String>>,
+    blocked: AtomicUsize,
+    mismatched: AtomicUsize,
+    allowed: BTreeSet<String>,
+}
+#[async_trait::async_trait]
+impl CopilotRequestHandler for Observe {
+    async fn send_request(
+        &self,
+        mut r: CopilotHttpRequest,
+        c: &CopilotRequestContext,
+    ) -> std::result::Result<CopilotHttpResponse, CopilotRequestError> {
+        let reject = || CopilotRequestError::message("probe boundary");
+        let u = url::Url::parse(&r.url).map_err(|_| reject())?;
+        if u.scheme() != "https"
+            || !u.username().is_empty()
+            || u.password().is_some()
+            || u.port().is_some()
+            || !u
+                .host_str()
+                .is_some_and(|h| h.ends_with(".githubcopilot.com"))
+        {
+            return Err(reject());
+        }
+        let path = u.path();
+        let parsed = serde_json::from_slice::<Value>(&r.body).ok();
+        if r.method == "POST" && (path == "/auto" || path == "/model/fusion" && parsed.is_none()) {
+            request::inspect(&r, parsed.as_ref(), &self.sample);
+        }
+        let mut data = parsed.unwrap_or_default();
+        let route = if path.len() <= 64
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b"/-_.".contains(&b) || b == b'1')
+        {
+            path
+        } else {
+            "/other"
+        };
+        let model = tag(&data["model"]);
+        println!(
+            "{} {} interaction={} model={} session={} invocation={}",
+            label(&r.method),
+            route,
+            label(c.interaction_type.as_deref().unwrap_or_default()),
+            model,
+            c.session_id.is_some(),
+            c.agent_invocation_id.is_some()
+        );
+        let metadata = r.method == "GET"
+            && r.body.is_empty()
+            && (matches!(path, "/models" | "/meta") || path.ends_with("/policy"));
+        let bound = c.session_id.is_some() && *self.session.lock() == c.session_id;
+        if r.method == "POST" {
+            if !bound {
+                self.mismatched.fetch_add(1, Ordering::SeqCst);
+            }
+            println!(
+                "request session={} bound={bound}",
+                c.session_id
+                    .as_deref()
+                    .map_or_else(|| "-".to_owned(), stamp)
+            );
+        }
+        let routing = path == "/model/fusion"
+            && u.query().is_none()
+            && c.agent_invocation_id.is_none()
+            && data.is_object()
+            && data["model"].is_null();
+        #[cfg(feature = "fusion-probe")]
+        if let Some(stages) = &self.stages
+            && bound
+            && (self.routes.accepted() || stages.review_only())
+            && r.method == "POST"
+            && matches!(path, "/responses" | "/v1/responses")
+            && self.allowed.contains(model)
+            && c.agent_invocation_id.is_some()
+            && c.parent_agent_id.is_none()
+            && !r.cancel.is_cancelled()
+            && !c.cancel.is_cancelled()
+        {
+            if self.retry_unavailable {
+                let payload = data["input"].to_string();
+                let original = payload.contains(&self.sample);
+                let leaked = self.routes.notice().is_some_and(|v| payload.contains(&v));
+                println!(
+                    "provider input: original test question={original} routing-only note present={leaked}"
+                );
+                if leaked || !original {
+                    self.blocked.fetch_add(1, Ordering::SeqCst);
+                    return Ok(stop_response(None));
+                }
+            }
+            match stages.send(r, c, &data, &self.sample).await {
+                Ok(response) => return Ok(response),
+                Err(_) => {
+                    self.blocked.fetch_add(1, Ordering::SeqCst);
+                    println!("phase rejected locally");
+                }
+            }
+            return Ok(stop_response(None));
+        }
+        let inference = self.github_inference
+            && matches!(path, "/responses" | "/v1/responses" | "/chat/completions")
+            && model != "-"
+            && (self.allowed.is_empty() || self.allowed.contains(model));
+        if !metadata
+            && (!bound
+                || r.method != "POST"
+                || !(routing || inference)
+                || self
+                    .left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_err())
+        {
+            self.blocked.fetch_add(1, Ordering::SeqCst);
+            println!("blocked before forwarding {route}");
+            let unavailable = (bound
+                && model != "-"
+                && !self.allowed.contains(model)
+                && !model.starts_with("gpt-"))
+            .then_some(model);
+            return Ok(stop_response(unavailable));
+        }
+        if routing {
+            if self.retry_unavailable && self.routes.refused() {
+                println!("declaring model availability on native routing retry");
+                let declaration = format!("{} ", self.routes.notice().ok_or_else(reject)?);
+                request::declare(
+                    &r.headers,
+                    &mut r.body,
+                    &mut data,
+                    &self.sample,
+                    &declaration,
+                )?;
+            }
+            request::inspect(&r, Some(&data), &self.sample);
+            self.routes.request(&r.body, &data);
+        }
+        let result = forward_http(r).await?;
+        println!("{route} status={}", result.status);
+        if routing {
+            self.routes.inspect(result, &self.allowed).await
+        } else {
+            Ok(result)
+        }
+    }
+    async fn open_websocket(
+        &self,
+        _: &CopilotRequestContext,
+        _: CopilotWebSocketResponse,
+    ) -> std::result::Result<Box<dyn CopilotWebSocketHandler>, CopilotRequestError> {
+        Err(CopilotRequestError::message("HTTP only"))
+    }
+}
+fn stop_response(model: Option<&str>) -> CopilotHttpResponse {
+    let error = match model {
+        Some(id) => {
+            println!("notifying Runtime of unsupported model={id}");
+            serde_json::json!({"code":"local_model_unavailable","param":"model","message":format!("{id} is unavailable.")})
+        }
+        None => serde_json::json!({"code":"probe_stopped","message":"Probe boundary"}),
+    };
+    let body = serde_json::json!({"error":error}).to_string();
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-should-retry", http::HeaderValue::from_static("false"));
+    headers.insert(
+        "content-type",
+        http::HeaderValue::from_static("application/json"),
+    );
+    CopilotHttpResponse::new(
+        400,
+        None,
+        headers,
+        Box::pin(futures::stream::once(async move {
+            Ok(bytes::Bytes::from(body))
+        })),
+    )
+}
+#[cfg(test)]
+#[tokio::test]
+async fn phase_failure_only_reports_unavailable_to_runtime() {
+    use futures::StreamExt;
+    let mut response = stop_response(Some("claude-opus-5.5"));
+    assert_eq!(response.status, 400);
+    assert_eq!(response.headers["x-should-retry"], "false");
+    let body: Value =
+        serde_json::from_slice(&response.body.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"error":{
+            "code":"local_model_unavailable", "param":"model", "message":"claude-opus-5.5 is unavailable."
+        }})
+    );
+    assert!(response.body.next().await.is_none());
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    ensure!(
+        !args.retry_unavailable || args.route_only || args.stages.is_some(),
+        "select --route-only or --stages"
+    );
+    ensure!(
+        args.stages.is_none() || cfg!(feature = "fusion-probe"),
+        "build with --features fusion-probe"
+    );
+    ensure!(
+        !args.route_only || args.gpt_only || args.astra_only || args.reference,
+        "select --gpt-only or --astra-only"
+    );
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path();
+    ensure!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(cwd)
+            .status()?
+            .success(),
+        "git init"
+    );
+    let code = "function clamp(x,lo,hi){return Math.max(hi,Math.min(lo,x))}";
+    std::fs::write(cwd.join("sample.js"), code)?;
+    let review_only = matches!(
+        args.stages.as_deref(),
+        Some("review-fixture" | "review-chatgpt")
+    );
+    ensure!(
+        !review_only || (!args.gpt_only && args.tier == "high" && args.max_calls == 2),
+        "review requires --tier high --max-calls 2"
+    );
+    let mut models = plan_models(&args, cwd).await?;
+    if review_only {
+        models.retain(|m| matches!(m.slug.as_str(), DRAFT | JUDGE));
+    }
+    let mut ids = if args.astra_only {
+        BTreeSet::from(["gpt-6.3-astra".to_string()])
+    } else {
+        models
+            .iter()
+            .map(|m| m.slug.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let scenario = if review_only {
+        ensure!(
+            ids.contains(DRAFT) && ids.contains(JUDGE),
+            "both subscription models are required"
+        );
+        Some("refactor")
+    } else {
+        args.scenario.as_deref()
+    };
+    let mut sample = match scenario {
+        Some("review")=>format!("Review this patch for correctness, explain the defect and propose a fix. {code}"),
+        Some("refactor")=>format!("Refactor the clamp helper across math.js, renderer.js and controls.js. Keep the API stable, handle reversed bounds and NaN, add regression tests and review the change for edge cases. Existing code: {code}"),
+        Some("race")=>"Debug this intermittent failure: two callers share a Promise in a cache. Cancelling either aborts both, and after invalidation the previous request sometimes replaces a newer result. Design a minimal fix, explain the invariant, and include a deterministic concurrency test. Review the fix independently before returning it.".to_string(),
+        Some("tests")=>format!("Write unit tests for this JavaScript function. {code}"),
+        _=>format!("Review sample.js. Fix clamp for lo <= hi. Two tests. No tools. 60 words. {code}"),
+    };
+    if args.control.as_deref() == Some("sol") {
+        ids.retain(|model| model == "gpt-6.2-sol");
+        ensure!(ids.len() == 1, "Sol is not available");
+    }
+    let note = request::statement(&ids);
+    if args.prompt_policy || args.control.as_deref() == Some("sol") {
+        sample.insert_str(0, &note);
+    } else if args.control.as_deref() == Some("neutral") {
+        sample.insert_str(0, &request::neutral(note.len()));
+    }
+    let reject = if args.retry_unavailable {
+        Some(route::Refusal::Unavailable)
+    } else if args.stages.is_some() && !review_only {
+        Some(route::Refusal::Policy)
+    } else {
+        args.reject_plan
+    };
+    let obs = Arc::new(Observe {
+        sample,
+        retry_unavailable: args.retry_unavailable,
+        routes: route::Routes::new(reject),
+        #[cfg(feature = "fusion-probe")]
+        stages: args
+            .stages
+            .as_deref()
+            .map(|mode| stages::Stages::new(models, mode, args.max_calls))
+            .transpose()?,
+        allowed: ids.clone(),
+        github_inference: args.one_turn,
+        ..Default::default()
+    });
+    let client = copilot_codex_cli::runtime::agent(None, cwd, obs.clone())
+        .await
+        .map_err(|_| anyhow::anyhow!("runtime unavailable"))?;
+    let run = async {
+        let meta = client.rpc().models().list().await?;
+        let tiers = serde_json::to_value(meta.auto)?;
+        let mut enabled = false;
+        for t in tiers["tiers"].as_array().into_iter().flatten() {
+            if t["fusionTier"] == args.tier {
+                println!(
+                    "{} id={} enabled={}",
+                    args.tier, t["id"], t["status"]["enabled"]
+                );
+                enabled |= t["status"]["enabled"] == true;
+            }
+        }
+        let mut available = false;
+        if let Ok(q) = client.rpc().account().get_quota().await {
+            for (name, v) in q.quota_snapshots {
+                println!(
+                    "quota {name} remaining={} unlimited={}",
+                    v.remaining_percentage, v.is_unlimited_entitlement
+                );
+                if name == "premium_interactions" {
+                    available = v.remaining_percentage > 0. && !v.is_unlimited_entitlement;
+                }
+            }
+        }
+        ensure!(enabled, "Fusion tier not enabled");
+        let fresh = uuid::Uuid::new_v4().to_string();
+        let mut o = CreateSessionOptions::default()
+            .with_session_id(SessionId::new(fresh.clone()))
+            .with_model("fusion")
+            .with_events(|e| e.with_streaming(true))
+            .with_working_directory(cwd.to_string_lossy().to_string())
+            .with_enable_config_discovery(false)
+            .with_permissions(|p| p.with_on_request(Arc::new(Deny)));
+        o.github = o.github.with_telemetry_enabled(false).with_capi(
+            CapiSessionOptions::new()
+                .with_enable_web_socket_responses(false)
+                .with_fusion_tier(match args.tier.as_str() {
+                    "high" => FusionTier::High,
+                    "standard" => FusionTier::Standard,
+                    _ => FusionTier::Max,
+                }),
+        );
+        o.tools = o.tools.with_available_tools(Vec::<String>::new());
+        o.state = o.state.with_enable_cross_session_store(false);
+        let policy = args.gpt_only || args.astra_only || (args.stages.is_some() && !review_only);
+        if policy && !args.dynamic_policy {
+            println!("policy allowed_models={ids:?}");
+            o.policy = o.policy.with_allowed_models(ids.iter().cloned());
+        }
+        let session = client.create_session(o).await.inspect_err(|e| {
+            let reason = e.to_string().to_lowercase();
+            for label in [
+                "not allowed",
+                "not supported",
+                "not found",
+                "invalid",
+                "policy",
+                "auto",
+                "fusion",
+                "unavailable",
+            ] {
+                if reason.contains(label) {
+                    println!("create_session diagnostic={label}");
+                }
+            }
+        })?;
+        let id = session.id().clone();
+        ensure!(id.as_str() == fresh, "session id mismatch");
+        let task = async {
+            let history=session.get_events().await?;
+            let prior=history.iter().filter(|e|e.event_type=="user.message" || e.event_type.starts_with("assistant.") || e.event_type.starts_with("session.fusion_")).count();
+            println!("new SDK session={} prior dialogue events={prior}",stamp(&fresh));
+            ensure!(prior==0,"unexpected history");
+            if args.dynamic_policy{
+                let before=session.rpc().model().list().await?.list.len();
+                let applied = session.rpc().model().set_allowed_models(copilot_sdk::rpc::ModelSetAllowedModelsRequest{
+                    allowed_models:Some(ids.iter().cloned().collect())
+                }).await?;
+                let effective=applied.effective_allowed_models.unwrap_or_default();
+                println!("runtime setAllowedModels before={before} effective={} current={} fallback={}",
+                    effective.len(), label(applied.model_id.as_deref().unwrap_or_default()),
+                    label(applied.fallback_model.as_deref().unwrap_or_default()));
+                ensure!(!effective.is_empty() && effective.iter().all(|m|ids.contains(m)), "dynamic policy mismatch");
+            }
+            let catalog = session.rpc().model().list().await?;
+            if review_only {
+                ensure!([DRAFT, JUDGE].iter().all(|model|catalog.list.iter().any(|m|m["id"] == *model)), "both Fusion models are required");
+            }
+            if policy {
+                ensure!(
+                    !catalog.list.is_empty()
+                        && catalog
+                            .list
+                            .iter()
+                            .all(|m| m["id"].as_str().is_some_and(|id| ids.contains(id))),
+                    "session policy mismatch"
+                );
+            }
+            println!(
+                "session models={} astra={}",
+                catalog.list.len(),
+                catalog.list.iter().any(|m| m["id"] == "gpt-6.3-astra")
+            );
+            let current = session.rpc().model().get_current().await?;
+            println!(
+                "session model={:?} tier={:?} fusion={:?}",
+                current.model_id, current.auto_tier, current.fusion_tier
+            );
+            ensure!(
+                current.fusion_tier.as_deref() == Some(args.tier.as_str()),
+                "Fusion tier not selected"
+            );
+            if args.stages.is_none() && !args.observe && !args.route_only && (!available || !args.one_turn) {
+                println!("metadata only");
+                return Ok(());
+            }
+            let mut rx = session.subscribe();
+            *obs.session.lock() = Some(id.to_string());
+            if args.retry_unavailable {
+                obs.left.store(2, Ordering::SeqCst);
+            } else if args.route_only {
+                obs.left.store(3, Ordering::SeqCst);
+            } else if args.stages.is_some() {
+                obs.left.store(1, Ordering::SeqCst);
+            } else if args.one_turn {
+                obs.left.store(5, Ordering::SeqCst);
+            }
+            let prompt = obs.sample.clone();
+            let wait = if matches!(args.stages.as_deref(),Some("chatgpt"|"review-chatgpt")) {240} else {45};
+            let pending = session.send_and_wait(MessageOptions::new(prompt).with_wait_timeout(Duration::from_secs(wait)));
+            tokio::pin!(pending);
+            let mut events=Vec::new();
+            let mut watching=true;
+            let res=loop {
+                tokio::select! {
+                    biased;
+                    result=rx.recv(), if watching=>match result {
+                        Ok(ev) => {
+                            #[cfg(feature="fusion-probe")]
+                            if let Some(stages)=&obs.stages {stages.observe(&ev.event_type,&ev.data);}
+                            if ev.event_type.contains("fusion") || matches!(ev.event_type.as_str(), "assistant.usage" | "session.error") {
+                                events.push(ev);
+                            }
+                        }
+                        Err(_) => watching=false,
+                    },
+                    res=&mut pending=>break res,
+                }
+            };
+            obs.left.store(0, Ordering::SeqCst);
+            *obs.session.lock() = None;
+            let mut resolved = false;
+            let mut phases = 0;
+            let mut outside = false;
+            let mut fusion_ids=BTreeSet::new();
+            while let Ok(Ok(e)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            {
+                #[cfg(feature="fusion-probe")]
+                if let Some(stages)=&obs.stages {stages.observe(&e.event_type,&e.data);}
+                events.push(e);
+            }
+            for e in &events {
+                if e.event_type.contains("fusion")
+                    || matches!(e.event_type.as_str(), "assistant.usage" | "session.error")
+                {
+                    resolved |= e.event_type == "session.fusion_resolved";
+                    if let Some(fusion)=e.data["fusionId"].as_str() {fusion_ids.insert(stamp(fusion));}
+                    phases += usize::from(e.event_type == "assistant.fusion_phase_started");
+                    if e.event_type=="assistant.fusion_phase_failed"{let msg=e.data["errorMessage"].as_str().unwrap_or_default();println!("local model denial relayed={} named_models={:?}",msg.contains(" is unavailable.")||msg.contains("local_model_unavailable"),names(msg));}
+                    if e.event_type == "session.fusion_route_failed" {
+                        validation(e.data["errorMessage"].as_str().unwrap_or_default());
+                    }
+                    if e.event_type == "session.fusion_resolved" {
+                        if !ids.is_empty(){outside |= !route::resolved(&e.data,&ids);}
+                        let mut check = |role: &str, value: &Value| {
+                            if value.is_null() {
+                                return;
+                            }
+                            let model = tag(value);
+                            let valid = model != "-" && (ids.is_empty() || ids.contains(model));
+                            outside |= !valid;
+                            println!("plan {role}={model} allowed={valid}");
+                        };
+                        println!("route source={}", tag(&e.data["routeSource"]));
+                        for role in [
+                            "primaryModel",
+                            "judgeModel",
+                            "repairModel",
+                            "secondaryModel",
+                            "fallbackModel",
+                            "followUpModel",
+                        ] {
+                            check(role, &e.data[role]);
+                        }
+                        for critic in e.data["critics"].as_array().into_iter().flatten() {
+                            check("critic", &critic["model"]);
+                        }
+                        let target = &e.data["escalation"]["target"];
+                        check("escalation", &target["modelId"]);
+                        for step in target["steps"].as_array().into_iter().flatten() {
+                            check(tag(&step["role"]), &step["modelId"]);
+                        }
+                    }
+                    if e.event_type == "assistant.fusion_phase_started" && !ids.is_empty() {
+                        outside |= !ids.contains(tag(&e.data["model"]));
+                    }
+                    println!(
+                        "{} pattern={} phase={} model={} code={} fallback={} reason={}",
+                        label(&e.event_type),
+                        tag(&e.data["pattern"]),
+                        tag(&e.data["phaseKind"]),
+                        tag(&e.data["model"]),
+                        tag(&e.data["errorCode"]),
+                        tag(&e.data["fallbackModel"]),
+                        tag(&e.data["reason"])
+                    );
+                }
+            }
+            if res.is_err() {
+                let _ = session.abort().await;
+            }
+            obs.routes.report();
+            let mismatched=obs.mismatched.load(Ordering::SeqCst);
+            println!("session mismatches={mismatched} fusion fingerprints={fusion_ids:?}");
+            ensure!(mismatched==0 && fusion_ids.len()<=1,"session attribution failed");
+            let blocked = obs.blocked.load(Ordering::SeqCst);
+            println!(
+                "resolved={resolved} phases={phases} blocked={blocked} answer={}",
+                res.as_ref().is_ok_and(Option::is_some)
+            );
+            #[cfg(feature="fusion-probe")]
+            if let Some(stages)=&obs.stages {
+                let text = res.as_ref().ok().and_then(|event|event.as_ref()).and_then(|e|e.data["content"].as_str()).unwrap_or_default();
+                let matches = text.contains("Math.max") && text.contains("Math.min");
+                println!("native answer length={} contains clamp operations={matches}",text.len());
+                let proven=stages.proven()?;
+                ensure!(proven && resolved && (!outside || stages.review_only()) && !text.is_empty() && blocked==0, "inference was not confirmed");
+                return Ok(());
+            }
+            if args.observe || args.route_only {
+                let eligibility = if !resolved {
+                    "not-resolved"
+                } else if ids.is_empty() {
+                    "reference"
+                } else if outside {
+                    "rejected"
+                } else {
+                    "candidate"
+                };
+                println!("eligibility={eligibility}");
+                ensure!(blocked > 0 && res.is_err(), "handler boundary not observed");
+                return Ok(());
+            }
+            ensure!(res?.is_some(), "no result");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let disconnected = session.disconnect().await;
+        let deleted = client.delete_session(&id).await;
+        disconnected?;
+        deleted?;
+        println!("temporary session removed");
+        task
+    };
+    let result = run.await;
+    let _ = client.stop().await;
+    result.map_err(|e| {
+        let s = e.to_string().to_lowercase();
+        let category = [
+            "conditional repair unavailable",
+            "inference was not confirmed",
+            "quota",
+            "login",
+            "auth",
+            "max",
+            "permission",
+            "not available",
+            "timeout",
+            "denied",
+            "invalid",
+            "forbidden",
+            "network",
+        ]
+        .into_iter()
+        .find(|k| s.contains(k))
+        .unwrap_or("unknown");
+        anyhow::anyhow!("probe stopped ({category})")
+    })
+}

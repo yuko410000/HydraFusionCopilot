@@ -1,4 +1,7 @@
 mod adapter;
+#[cfg(feature = "fusion-probe")]
+#[doc(hidden)]
+pub use adapter::probe_stage;
 pub mod agent;
 pub mod auth;
 pub mod catalog;

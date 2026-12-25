@@ -7,6 +7,10 @@ license = "MIT"
 description = "Copilot agent runtime with opt-in ChatGPT plan inference"
 publish = false
 
+[features]
+# The experimental example is separate from the distributed CLI.
+fusion-probe = []
+
 [dependencies]
 ahp = "=1.1.0"
 jiff = { version="0.2", default-features=false, features=["std"] }
