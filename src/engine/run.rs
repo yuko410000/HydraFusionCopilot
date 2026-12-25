@@ -1,0 +1,531 @@
+use super::{Services, Source, github_identity};
+use crate::{
+    agent::{Controls, Mode},
+    catalog::Profile,
+    events::{Event, Events},
+    history::Exchange,
+    metrics::{Report, Tokens},
+    router::{Branch, Turn},
+    storage::{self, Record},
+};
+use anyhow::{Context, Result, bail, ensure};
+use copilot_sdk::{Attachment, MessageOptions, session::Session};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Debug)]
+struct NoReply;
+impl std::fmt::Display for NoReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::metrics::EMPTY_TURN)
+    }
+}
+impl std::error::Error for NoReply {}
+
+pub struct Conversation {
+    pub services: Arc<Services>,
+    pub record: Record,
+    controls: Controls,
+    permissions: Arc<crate::permission::Measured>,
+    native: Option<(String, Session)>,
+    lease: Option<crate::adapter::Lease>,
+    branch: Branch,
+    _lock: std::fs::File,
+}
+impl Conversation {
+    pub fn controls(&self) -> Controls {
+        Controls {
+            permissions: self.permissions.inner.clone(),
+            ..self.controls.clone()
+        }
+    }
+    pub fn open(services: Arc<Services>, mut record: Record, controls: Controls) -> Result<Self> {
+        let id = Uuid::parse_str(&record.id)?;
+        ensure!(id.to_string() == record.id, "无效会话标识");
+        let lock = storage::lock(&services.root.join("sessions").join(format!("{id}.lock")))?;
+        let path = services.root.join("sessions").join(format!("{id}.bin"));
+        if path.try_exists()? {
+            record = Record::load(&services.root, &record.id, &record.account)?;
+        }
+        ensure!(
+            record.cwd.canonicalize()? == services.cwd.canonicalize()?,
+            "请在原工作目录中打开此会话"
+        );
+        services.selected(&record)?;
+        record.save(&services.root)?;
+        let prefix = record.last_prefix.clone();
+        let permissions = Arc::new(crate::permission::Measured::new(
+            controls.permissions.clone(),
+        ));
+        Ok(Self {
+            services,
+            record,
+            controls: Controls {
+                permissions: permissions.clone(),
+                ..controls
+            },
+            permissions,
+            native: None,
+            lease: None,
+            branch: Branch {
+                name: "main".into(),
+                prefix,
+            },
+            _lock: lock,
+        })
+    }
+    pub fn select(&mut self, provider: Source, p: &Profile) -> Result<()> {
+        if self.services.selected(&self.record)? == (provider, p.clone()) {
+            return Ok(());
+        }
+        let mut next = self.record.clone();
+        self.services.select(&mut next, provider, p)?;
+        next.save(&self.services.root)?;
+        self.record = next;
+        Ok(())
+    }
+    pub fn selected(&self) -> Result<(Source, Profile)> {
+        self.services.selected(&self.record)
+    }
+    pub async fn close(&mut self) {
+        if let Some((_, s)) = self.native.take() {
+            let _ = s.disconnect().await;
+        }
+    }
+    pub async fn send(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<Attachment>,
+        events: Events,
+        cancel: CancellationToken,
+    ) -> Result<Turn> {
+        self.send_visible(
+            Uuid::new_v4().to_string(),
+            prompt,
+            prompt,
+            attachments,
+            events,
+            cancel,
+        )
+        .await
+    }
+    /// Preserve user-visible text separately from the one-provider expansion
+    /// of attachments, tool context, and editor-only model representations.
+    pub(crate) async fn send_visible(
+        &mut self,
+        turn_id: String,
+        visible: &str,
+        prompt: &str,
+        attachments: Vec<Attachment>,
+        events: Events,
+        cancel: CancellationToken,
+    ) -> Result<Turn> {
+        ensure!(!prompt.trim().is_empty(), "消息为空");
+        ensure!(
+            !self.record.history.visible.iter().any(|e| e.id == turn_id),
+            "已处理本轮，未重复提交"
+        );
+        let start = Instant::now();
+        let approval_start = self.permissions.elapsed();
+        let (source, p) = self.selected()?;
+        let compact = visible.trim() == "/compact";
+        ensure!(
+            compact || prompt.trim() != "/compact",
+            "只有直接输入 /compact 才能压缩会话"
+        );
+        if compact {
+            ensure!(
+                prompt.trim() == "/compact" && attachments.is_empty(),
+                "压缩命令不接受参数或附件"
+            );
+            ensure!(
+                self.record.history.native_session.is_some()
+                    && self.record.history.branch.as_deref()
+                        == Some(&format!("{}/{}", source.id(), p.selected.model)),
+                "当前模型没有可压缩的原生会话，请先在本模型完成一轮对话"
+            );
+        }
+        let mut turn = Turn::default();
+        let mut result = tokio::select! {
+            biased;
+            _=cancel.cancelled()=>Err(crate::chat::Interrupted.into()),
+            result=async{
+                if source==Source::ChatGpt{
+                    self.services.router().context("请登录 ChatGPT")?.available()?;
+                }
+                self.native_turn(source,&p,prompt,attachments,&events,&mut turn).await
+            }=>result
+        };
+        let mut incomplete = false;
+        if let Some(lease) = self.lease.take() {
+            match lease.finish(&mut turn, &mut self.branch) {
+                Err(e) if !cancel.is_cancelled() => result = Err(e),
+                Ok(Some(false))
+                    if !compact
+                        && !cancel.is_cancelled()
+                        && (result.is_ok()
+                            || result.as_ref().is_err_and(|e| e.is::<NoReply>())) =>
+                {
+                    // The SDK is idle and the upstream completed. Keep the
+                    // workspace and tool history for the user's next turn.
+                    if let Some((_, session)) = &self.native {
+                        result = Ok(session.id().to_string());
+                        incomplete = true;
+                    }
+                }
+                Ok(None) if result.is_ok() && !compact => {
+                    result = Err(anyhow::anyhow!("Copilot 未收到完整的套餐响应"))
+                }
+                _ => (),
+            }
+        }
+        if result.is_err() {
+            if let Some((_, s)) = self.native.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(4), s.abort()).await;
+                let _ = s.disconnect().await;
+            }
+            if !compact
+                && self
+                    .record
+                    .history
+                    .branch
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with(source.id()))
+            {
+                self.record.history.native_session = None;
+            }
+        }
+        let now = storage::now();
+        self.record.updated = now;
+        self.record.last_turn_ms = start.elapsed().as_millis() as u64;
+        self.record.last_tool_ms = turn.tool_ms;
+        self.record.last_approval_ms = self
+            .permissions
+            .elapsed()
+            .saturating_sub(approval_start)
+            .as_millis() as u64;
+        self.record.last_model_ms =
+            (source == Source::ChatGpt && !turn.reports.is_empty()).then(|| {
+                turn.reports
+                    .iter()
+                    .map(|r| r.total_ms.saturating_sub(r.prepare_ms))
+                    .sum()
+            });
+        self.record.last_model_count = turn.reports.len();
+        self.record.last_reports = turn.reports[turn.reports.len().saturating_sub(8)..].to_vec();
+        if source == Source::ChatGpt {
+            self.record.record(turn.submitted, &turn.reports);
+            self.record.last_prefix.clone_from(&self.branch.prefix);
+        } else {
+            self.record.github_turns += turn.submitted;
+            for report in &turn.reports {
+                self.record.github_total = Some(
+                    self.record
+                        .github_total
+                        .take()
+                        .map_or_else(|| report.tokens.clone(), |t| t.merge(&report.tokens)),
+                );
+                self.record.github_last = Some(report.clone());
+            }
+        }
+        if let Ok(native_id) = &result
+            && !compact
+        {
+            self.record.history.push(
+                Exchange {
+                    id: turn_id,
+                    prompt: visible.into(),
+                    answer: crate::permission::display(&turn.answer),
+                    source: source.id().into(),
+                    model: p.selected.model,
+                    time: now,
+                    incomplete,
+                },
+                native_id.clone(),
+            );
+        }
+        self.record.save(&self.services.root)?;
+        result?;
+        ensure!(
+            !incomplete,
+            "{} 已保留本次 Copilot 会话，未自动重试。",
+            crate::metrics::EMPTY_TURN
+        );
+        Ok(turn)
+    }
+    async fn native_turn(
+        &mut self,
+        source: Source,
+        p: &Profile,
+        prompt: &str,
+        attachments: Vec<Attachment>,
+        events: &Events,
+        turn: &mut Turn,
+    ) -> Result<String> {
+        let services = self.services.clone();
+        let (catalog, client, adapter, mode) = match source {
+            Source::ChatGpt => {
+                let agent = services.agent(&p.selected.model).await?;
+                (
+                    &agent.catalog,
+                    &agent.client,
+                    Some(&agent.adapter),
+                    Mode::Plan,
+                )
+            }
+            Source::Copilot => {
+                let (catalog, client) = services.github.get().context("请先登录 GitHub Copilot")?;
+                (catalog, client, None, Mode::Copilot)
+            }
+        };
+        ensure!(
+            github_identity(client).await? == catalog.account,
+            "GitHub 登录已变化，请重开会话"
+        );
+        let model = &p.selected.model;
+        let branch = format!("{}/{model}", source.id());
+        let key = format!("{branch}/{}/{}", p.selected.effort, p.selected.context);
+        if self.native.as_ref().is_none_or(|(k, s)| {
+            *k != key || self.record.history.native_session.as_deref() != Some(s.id().as_str())
+        }) {
+            if let Some((_, s)) = self.native.take() {
+                let _ = s.disconnect().await;
+            }
+            let history = &self.record.history;
+            let resume =
+                history.branch.as_ref() == Some(&branch) && history.native_session.is_some();
+            if resume {
+                ensure!(
+                    history
+                        .agent_owner
+                        .as_ref()
+                        .is_none_or(|o| o == &catalog.account),
+                    "原生 Agent 登录已改变，停止恢复"
+                );
+            }
+            let id = if resume {
+                history.native_session.clone().unwrap_or_default()
+            } else {
+                Uuid::new_v4().to_string()
+            };
+            let session = self
+                .controls
+                .open(client, &self.record.cwd, &id, p, mode, resume)
+                .await?;
+            if !resume && !history.visible.is_empty() {
+                session
+                    .rpc()
+                    .history()
+                    .import_conversation(serde_json::from_value(history.import())?)
+                    .await
+                    .context("无法导入可见历史，未发送新消息")?;
+            }
+            self.native = Some((key, session));
+        }
+        let (_, session) = self.native.as_ref().context("Copilot 尚未就绪")?;
+        self.record.history.agent_owner = Some(catalog.account.clone());
+        if let Some(adapter) = adapter {
+            let router = services.plans.get().context("请先连接 ChatGPT")?.1.clone();
+            self.lease = Some(adapter.bind(
+                session.id().as_str(),
+                &self.record.id,
+                p,
+                router,
+                events.clone(),
+                self.branch.prefix.clone(),
+            )?);
+        }
+        if prompt.trim() == "/compact" {
+            let _ = events.send(Event::Activity("Copilot 正在压缩上下文".into()));
+            let result =
+                tokio::time::timeout(Duration::from_secs(1800), session.rpc().history().compact())
+                    .await
+                    .context("Copilot 压缩超时")?
+                    .map_err(|_| anyhow::anyhow!("Copilot 无法生成压缩摘要"))?;
+            if source == Source::Copilot {
+                turn.submitted += 1;
+            }
+            turn.answer = if result.success {
+                format!(
+                    "Copilot 已压缩上下文，减少 {} 条消息、{} 个令牌。",
+                    result.messages_removed, result.tokens_removed
+                )
+            } else {
+                "Copilot 本次未压缩上下文。".to_owned()
+            };
+            let _ = events.send(Event::Text(turn.answer.clone()));
+            update_context(session, &mut self.record).await;
+            return Ok(session.id().to_string());
+        }
+        let mut rx = session.subscribe();
+        let start = Instant::now();
+        let mut last_message = String::new();
+        let mut calls = HashMap::new();
+        // Consume the SDK's existing stream. Never collect the arguments
+        // here: patches and command lines can be large and sensitive.
+        let mut inputs = HashMap::new();
+        let mut thinking = false;
+        let message = MessageOptions::new(prompt)
+            .with_wait_timeout(Duration::from_secs(1800))
+            .with_attachments(attachments);
+        let request = session.send_and_wait(message);
+        tokio::pin!(request);
+        if source == Source::Copilot {
+            turn.submitted += 1;
+        }
+        let mut live = true;
+        // send_and_wait can settle before the background summary. Keep the
+        // same subscription binding alive until the SDK has its checkpoint.
+        let mut summarizing = false;
+        let mut empty_turn = false;
+        let mut response = None;
+        let deadline = tokio::time::sleep(Duration::from_secs(1800));
+        tokio::pin!(deadline);
+        let result = loop {
+            tokio::select! {
+                biased;
+                _=&mut deadline=>bail!("Copilot 会话等待超时，未切换订阅"),
+                event=rx.recv(),if live=>{
+                    let Ok(e)=event else{live=false; summarizing=false; if let Some(r)=response.take(){break r;} continue;};
+                    let data=e.data;
+                    let id=data["toolCallId"].as_str().unwrap_or_default().to_string();
+                    let elapsed=start.elapsed().as_millis() as u64;
+                    match e.event_type.as_str(){
+                        "session.compaction_start"=>{
+                            summarizing=true;
+                            let _=events.send(Event::Activity("Copilot 正在自动压缩上下文".into()));
+                        }
+                        "session.compaction_summarized"|"session.compaction_complete"=>{
+                            summarizing=false;
+                            let message=if data["success"]==false {"Copilot 本次未完成压缩"}
+                                else if e.event_type=="session.compaction_summarized" {"Copilot 已生成上下文摘要"}
+                                else {"Copilot 已完成上下文压缩"};
+                            let _=events.send(Event::Activity(message.into()));
+                        }
+                        "session.error" if data["errorCode"]=="empty_turn"=>empty_turn=true,
+                        "assistant.message_delta" if e.agent_id.is_none()=>{
+                            if let Some(text)=data["deltaContent"].as_str().filter(|s|!s.is_empty()){
+                                turn.answer.push_str(text);
+                                let _=events.send(Event::Text(text.to_owned()));
+                            }
+                        }
+                        "assistant.message" if e.agent_id.is_none()=>last_message=data["content"].as_str().unwrap_or_default().to_string(),
+                        "assistant.reasoning_delta" if source==Source::Copilot && e.agent_id.is_none() && !thinking=>{
+                            // Copilot owns the model. Display its activity,
+                            // without guessing a vendor's raw reasoning format.
+                            thinking=true;
+                            let _=events.send(Event::Thinking);
+                        }
+                        "assistant.reasoning" if source==Source::Copilot && e.agent_id.is_none() && thinking=>{
+                            thinking=false;
+                            let _=events.send(Event::ThinkingDone);
+                        }
+                        "assistant.tool_call_delta" if !id.is_empty() && !calls.contains_key(&id)=>{
+                            let (start, last, bytes, name) = inputs.entry(id.clone()).or_insert((elapsed, None, 0usize, "Copilot".to_string()));
+                            if let Some(n) = data["toolName"].as_str().filter(|s|!s.is_empty() && *s!=name) {
+                                *name=n.into();
+                            }
+                            *bytes+=data["inputDelta"].as_str().map_or(0,str::len);
+                            if last.is_none_or(|t|elapsed-t>=1000){
+                                let _=events.send(Event::ToolInput{id,name:name.clone(),bytes:*bytes,ms:elapsed-*start});
+                                *last=Some(elapsed);
+                            }
+                        }
+                        "tool.execution_start"=>{
+                            inputs.remove(&id);
+                            calls.insert(id.clone(),Instant::now());
+                            let _=events.send(Event::ToolStart{id,name:data["toolName"].as_str().unwrap_or("Copilot").into()});
+                        }
+                        "tool.execution_complete"=>{
+                            let ms=calls.remove(&id).map(|s|s.elapsed().as_millis() as u64).unwrap_or(0);
+                            turn.tool_ms+=ms;
+                            let _=events.send(Event::ToolEnd{id,ok:data["success"]==true,ms});
+                        }
+                        "assistant.usage" if e.agent_id.is_none()=>{
+                            if let Some(n)=data["maxPromptTokens"].as_u64(){
+                                self.record.confirmed_budget=Some(n);
+                                let _=events.send(Event::Budget(n));
+                            }
+                            if source==Source::ChatGpt{continue}
+                            let tokens=Tokens{input:data["inputTokens"].as_u64(),output:data["outputTokens"].as_u64(),
+                                cached:data["cacheReadTokens"].as_u64(),written:data["cacheWriteTokens"].as_u64(),
+                                reasoning:data["reasoningTokens"].as_u64()};
+                            let ms=|key:&str|data[key].as_f64().filter(|v|v.is_finite() && *v>=0.).map(|v|v.round() as u64);
+                            let report=Report{tokens,total_ms:ms("duration").unwrap_or_default(),first_text_ms:ms("outputTtftMs"),
+                                first_delta_ms:ms("timeToFirstTokenMs"),prefix:"GitHub Copilot · SDK 上报".into(),..Default::default()};
+                            let _=events.send(Event::Usage{session:session.id().to_string(),report:Box::new(report.clone())});
+                            turn.reports.push(report);
+                        }
+                        _=>{}
+                    }
+                }
+                result=&mut request,if response.is_none()=>{
+                    if result.is_err(){break result;}
+                    response=Some(result);
+                },
+            }
+            if !summarizing && let Some(r) = response.take() {
+                break r;
+            }
+        };
+        let reply = result.map_err(|e| {
+            if !e.is_transport_failure()
+                && (empty_turn
+                    || e.to_string()
+                        .to_lowercase()
+                        .contains("no response was returned"))
+            {
+                return anyhow::Error::new(NoReply);
+            }
+            let reason = if e.is_transport_failure() {
+                "Copilot Runtime 连接中断，已停止"
+            } else if matches!(
+                e.kind(),
+                copilot_sdk::ErrorKind::Session(copilot_sdk::SessionErrorKind::Timeout(_))
+            ) {
+                "Copilot 等待最终回答超时"
+            } else {
+                "Copilot Agent 提前结束，未完成回答"
+            };
+            anyhow::anyhow!("{} · {reason} · 未切换订阅", source.title())
+        })?;
+        if turn.answer.is_empty() {
+            turn.answer = reply
+                .as_ref()
+                .and_then(|v| v.data["content"].as_str())
+                .unwrap_or(&last_message)
+                .to_string();
+            if turn.answer.trim().is_empty() {
+                return Err(NoReply.into());
+            }
+            let _ = events.send(Event::Text(turn.answer.clone()));
+        }
+        update_context(session, &mut self.record).await;
+        Ok(session.id().to_string())
+    }
+}
+
+async fn update_context(session: &Session, record: &mut Record) {
+    // Keep numbers only. The detailed attribution can contain filenames,
+    // prompt data, agent names and other private metadata.
+    record.native_context = None;
+    if let Ok(Ok(result)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        session.rpc().metadata().get_context_attribution(),
+    )
+    .await
+        && let Some(c) = result.context_attribution
+    {
+        record.native_context = Some(storage::NativeContext {
+            used: c.total_tokens,
+            limit: c.prompt_token_limit,
+            threshold: c.compaction_threshold,
+            compactions: c.compactions.count,
+        });
+    }
+}

@@ -1,0 +1,53 @@
+# 上游版本与升级
+
+## V0.0.1 锁定版本
+
+| 组件 | 版本 | 固定提交或校验 |
+| --- | --- | --- |
+| [Codex CLI](https://github.com/openai/codex/releases/tag/rust-v0.180.0) | `rust-v0.180.0` | `cc8ab2ea5654c15673ca3095fee461c88429a0c3` |
+| [Copilot SDK](https://github.com/microsoft/copilot-sdk/releases/tag/v2.0.16) | `v2.0.16` | `14faabdd6c979854d1302eb4468a48efbfb810c4` |
+| [Copilot Runtime](https://github.com/github/copilot-cli/releases/tag/v1.0.129) | `1.0.129` · SDK 协议 4 | 安装脚本核验 npm 压缩包的 SHA-512，程序核验可执行文件的 SHA-256 和运行时握手 |
+| [Agent Host Protocol](https://github.com/microsoft/agent-host-protocol) | `ahp 1.1.0` | Cargo.lock |
+
+源码检出位于 `upstream/codex` 和 `upstream/copilot-sdk`。仓库只提交固定版本、补丁及构建脚本。`scripts/bootstrap.ps1` 遇到不同的提交或未知的本地改动会停止，保留已有检出。`.cargo/config.toml` 禁止 SDK 构建期间自动下载或嵌入另一个 Runtime。
+
+## 查看更新
+
+在已解压的发布包目录运行下列命令。使用源码构建时可把路径换成 `.\target\release\copilot-codex-cli.exe`。
+
+```powershell
+.\copilot-codex-cli.exe upstream versions
+.\copilot-codex-cli.exe upstream check
+```
+
+第一条离线显示版本。第二条只读取三个官方项目的公开稳定版记录，筛掉草稿和预发布版本，列出变更摘要、发布说明链接、相关文件及建议复测范围。比较结果可能被截断。它不会下载二进制文件、更新仓库、改动本机安装或触发推理。
+
+## 评估每次更新
+
+1. 阅读官方发布说明，在单独的开发分支核对差异。SDK 和 Runtime 要一起检查。优先评估修复订阅协议、工具流、权限和会话可靠性的更新。
+2. Codex 重点检查 `codex-api` 的模型目录、Responses 请求、会话头，`codex-client` 的流终止和取消逻辑，以及登录组件的授权、刷新和注销。关注新的工具事件、缓存键、用量字段和已完成响应的输出列表。
+3. Copilot SDK 重点检查 `CopilotRequestHandler`、会话创建与恢复、授权回调、压缩、模型能力和协议版本。Runtime 单独核验安装来源、哈希和实际握手。检查 VS Code 的 AHP 模型配置、权限和 `chat/usage` 字段。
+4. 确认采用后同步修改 `scripts/bootstrap.ps1`、`src/upstream.rs`、安装脚本及 Runtime 常量，重做必要的最小补丁，核对 `Cargo.lock` 和第三方声明。不要直接将未审查的上游工作树打进发布包。
+5. 先进行离线测试和本机 Runtime 验证。使用真实模型时，需在授权范围内用隔离的临时文件验证工具回传、取消、缓存与用量。GitHub 和 ChatGPT 的额度分别核对。
+
+## 构建与验证
+
+```powershell
+.\scripts\bootstrap.ps1
+cargo build --locked --release
+cargo fmt --check
+cargo clippy --locked --no-deps --all-targets -- -D warnings
+cargo test --locked
+.\target\release\copilot-codex-cli.exe doctor
+```
+
+有完整检出和本地依赖缓存时可使用 `.\scripts\bootstrap.ps1 -SourceOnly -Offline` 复核源码。Codex 部分保留两处小改动，分别开放未经 Agent 事件转换的 HTTP 响应流，以及在消费者关闭时取消 SSE 读取。代码位置见 `patches/codex-copilot-stream.patch`。Copilot SDK 直接使用固定版本。
+
+默认测试无需推理额度。已经有 GitHub 登录且允许读取模型目录时，可以在临时 PowerShell 中运行下面的测试。模型输出由本地样本提供，文件操作发生在临时目录。
+
+```powershell
+$env:C3_NATIVE_TEST = 'metadata-only'
+cargo test --locked --lib -- --ignored --test-threads=1 authenticated_runtime_offline_inference native_compaction switch_and_resume_visible_only websocket_models_permissions_reconnect_and_cancel native_execution_isolation_and_recovery read_permission_only_allows_local_files
+```
+
+真实订阅测试另行启用，详见 `src/engine/native_test`。它们可能消耗套餐或积分，默认跳过。分发前，先构建锁定依赖，再运行 `.\scripts\package.ps1`。用 `.\scripts\verify-package.ps1 -RuntimeArchive <已下载的官方压缩包>` 验证 ZIP、全新用户目录、错误安装包拦截、重复安装、协议握手和 CLI 入口。

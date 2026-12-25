@@ -1,0 +1,69 @@
+[package]
+name = "copilot-codex-cli"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Copilot agent runtime with opt-in ChatGPT plan inference"
+publish = false
+
+[dependencies]
+ahp = "=1.1.0"
+jiff = { version="0.2", default-features=false, features=["std"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+subtle = "2"
+# scripts/bootstrap.ps1 verifies and checks out the exact release revisions.
+copilot-sdk = { path = "upstream/copilot-sdk/rust", default-features = false, features = ["runtime","network-forwarding"] }
+codex-api = { path = "upstream/codex/codex-rs/codex-api" }
+codex-client = { path = "upstream/codex/codex-rs/codex-client" }
+codex-http-client = { path = "upstream/codex/codex-rs/http-client" }
+codex-utils-rustls-provider = { path = "upstream/codex/codex-rs/utils/rustls-provider" }
+anyhow = "1"
+async-stream = "0.3"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+http = "1"
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+parking_lot = "0.12"
+rand = "0.9"
+thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "json"] }
+rustyline = { version = "17", default-features = false }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+pretty_assertions = "1.4"
+wiremock = "0.6"
+copilot-sdk = { path = "upstream/copilot-sdk/rust", default-features = false, features = ["runtime", "test-support"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+strip = "debuginfo"
+
+# Use the exact protocol-compatible pair pinned by codex-rs 0.180.0.
+[patch.crates-io]
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
+
+[patch."ssh://git@github.com/openai-oss-forks/tungstenite-rs.git"]
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }

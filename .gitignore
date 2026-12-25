@@ -1,0 +1,13 @@
+# Local upstream checkouts, build caches and local test data
+/upstream/
+/target/
+/.local/
+/.tools/
+/.test-home/
+/dist/
+*.log
+*.pdb
+.env
+.env.*
+registration.json*
+**/auth.json

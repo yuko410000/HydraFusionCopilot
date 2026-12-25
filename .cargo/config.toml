@@ -1,0 +1,3 @@
+# Always use a verified, separate runtime. Do not embed it in the binary.
+[env]
+COPILOT_SKIP_CLI_DOWNLOAD = { value = "1", force = true }
