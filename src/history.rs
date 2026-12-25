@@ -21,6 +21,11 @@ pub struct Exchange {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct History {
     pub visible: Vec<Exchange>,
+    /// Hashes of recovery messages already sent on this native branch.
+    /// Never export the messages through visible history.
+    #[cfg(feature = "fusion-preview")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fusion_notices: Vec<String>,
     pub native_session: Option<String>,
     #[serde(default)]
     pub agent_owner: Option<String>,
@@ -45,6 +50,10 @@ impl History {
         json!({"events":events})
     }
     pub fn push(&mut self, pair: Exchange, native_id: String) {
+        #[cfg(feature = "fusion-preview")]
+        if self.native_session.as_deref() != Some(&native_id) {
+            self.fusion_notices.clear();
+        }
         self.branch = Some(format!("{}/{}", pair.source, pair.model));
         self.visible.push(pair);
         self.native_session = Some(native_id);

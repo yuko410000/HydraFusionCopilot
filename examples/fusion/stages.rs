@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use copilot_codex_cli::{
     auth,
     catalog::Model,
+    complete_json,
     plan::Plan,
     probe_stage,
     router::{Inference, Router, StreamBody},
@@ -398,44 +399,6 @@ impl Stages {
     }
 }
 
-/// The native judge expects a non-streaming Responses envelope. Our
-/// subscription adapter emits one validated SSE event in each chunk.
-async fn complete_json(mut response: CopilotHttpResponse) -> Result<CopilotHttpResponse> {
-    use futures::StreamExt;
-    while let Some(frame) = response.body.next().await {
-        let bytes = frame?;
-        let s = std::str::from_utf8(&bytes)?;
-        if !s.starts_with("event: response.completed\n") {
-            continue;
-        }
-        let data = s
-            .lines()
-            .filter_map(|l| l.strip_prefix("data: "))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut event: Value = serde_json::from_str(&data)?;
-        let result = event["response"].take();
-        ensure!(
-            event["type"] == "response.completed"
-                && result["status"] == "completed"
-                && result["output"].is_array()
-        );
-        let message = bytes::Bytes::from(serde_json::to_vec(&result)?);
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            "content-type",
-            http::HeaderValue::from_static("application/json"),
-        );
-        return Ok(CopilotHttpResponse::new(
-            200,
-            None,
-            headers,
-            Box::pin(futures::stream::once(async move { Ok(message) })),
-        ));
-    }
-    bail!("missing completed judge response")
-}
-
 struct Fixture {
     reject: bool,
 }
@@ -616,6 +579,11 @@ mod tests {
         let good = "event: response.completed\ndata: {\"type\":\"response.completed\",\ndata: \"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\"}],\"id\":\"resp_sample\"}}\n\n";
         assert!(complete_json(response(vec![delta])).await.is_err());
         assert!(complete_json(response(vec![delta, bad])).await.is_err());
+        let only_thinking = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\"}]}}\n\n";
+        let called = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\"},{\"type\":\"function_call\"}]}}\n\n";
+        for invalid in [only_thinking, called] {
+            assert!(complete_json(response(vec![invalid])).await.is_err());
+        }
         use futures::StreamExt;
         let mut ok = complete_json(response(vec![delta, good])).await.unwrap();
         assert_eq!(ok.headers["content-type"], "application/json");

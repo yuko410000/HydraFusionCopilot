@@ -1,6 +1,9 @@
 mod adapter;
 #[cfg(feature = "fusion-probe")]
 #[doc(hidden)]
+pub use adapter::complete_json;
+#[cfg(feature = "fusion-probe")]
+#[doc(hidden)]
 pub use adapter::probe_stage;
 pub mod agent;
 pub mod auth;
@@ -8,6 +11,8 @@ pub mod catalog;
 pub mod chat;
 pub mod engine;
 pub mod events;
+#[cfg(feature = "fusion-preview")]
+mod fusion;
 pub mod history;
 pub mod host;
 pub mod metrics;

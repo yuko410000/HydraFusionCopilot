@@ -111,7 +111,13 @@ impl Controls {
         mode: Mode,
         resume: bool,
     ) -> Result<Session> {
-        let model = &p.selected.model;
+        let model = p.selected.model.as_str();
+        #[cfg(feature = "fusion-preview")]
+        let fusion = (mode == Mode::Plan)
+            .then(|| crate::fusion::tier(model))
+            .flatten();
+        #[cfg(feature = "fusion-preview")]
+        let model = if fusion.is_some() { "fusion" } else { model };
         let mut options = CreateSessionOptions::default()
             .with_session_id(SessionId::new(id))
             .with_working_directory(cwd)
@@ -134,9 +140,14 @@ impl Controls {
             .with_telemetry_enabled(false)
             .with_interactive_user(self.interactive);
         if mode == Mode::Plan {
-            options.github = options.github.with_capi(
-                copilot_sdk::CapiSessionOptions::new().with_enable_web_socket_responses(false),
-            );
+            let capi =
+                copilot_sdk::CapiSessionOptions::new().with_enable_web_socket_responses(false);
+            #[cfg(feature = "fusion-preview")]
+            let capi = match fusion {
+                Some(tier) => capi.with_fusion_tier(tier),
+                None => capi,
+            };
+            options.github = options.github.with_capi(capi);
             options.tools = options
                 .tools
                 .with_search(ToolSearchConfig::new().with_enabled(false));

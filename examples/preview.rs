@@ -117,6 +117,15 @@ async fn main() -> Result<()> {
     let p = plan
         .choose(Some("gpt-6.3-astra"), Some("272k"), Some("low"))
         .or_else(|_| plan.choose(None, None, None))?;
+    #[cfg(feature = "fusion-preview")]
+    let p = plan.choose(Some("@fusion-high"), None, None).unwrap_or(p);
+    #[cfg(feature = "fusion-preview")]
+    eprintln!(
+        "Preview route · High {} · Max {} · selected {}",
+        plan.models.iter().any(|m| m.slug == "@fusion-high"),
+        plan.models.iter().any(|m| m.slug == "@fusion-max"),
+        p.selected.model
+    );
     svc.new_record(Source::ChatGpt, &p)?.save(&state)?;
     let host = Host::new(svc.clone(), Default::default())?;
     let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;

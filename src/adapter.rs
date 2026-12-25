@@ -34,6 +34,8 @@ pub(crate) struct Adapter {
     pub(crate) test_sessions: Mutex<HashSet<String>>,
 }
 struct Active {
+    #[cfg(feature = "fusion-preview")]
+    fusion: Option<Arc<crate::fusion::SessionRoute>>,
     conversation: String,
     link: crate::plan::TurnLink,
     profile: Profile,
@@ -63,10 +65,27 @@ impl Drop for Lease {
     }
 }
 impl Lease {
+    #[cfg(feature = "fusion-preview")]
+    pub(crate) fn fusion(&self) -> Option<&crate::fusion::SessionRoute> {
+        self.active.fusion.as_deref()
+    }
+    #[cfg(feature = "fusion-preview")]
+    pub(crate) fn recovery(&self, prompt: &str) -> Option<crate::fusion::Recovery> {
+        let state = self.active.state.lock();
+        if state.failed.is_some()
+            || self.active.stop.is_cancelled()
+            || state.final_text != Some(true)
+            || state.submitted != state.reports.len()
+        {
+            return None;
+        }
+        self.fusion()?.recovery(prompt)
+    }
     pub(crate) fn finish(self, turn: &mut Turn, branch: &mut Branch) -> Result<Option<bool>> {
         let mut state = self.active.state.lock();
-        turn.submitted = state.submitted;
-        turn.reports = std::mem::take(&mut state.reports);
+        let complete = state.submitted == state.reports.len();
+        turn.submitted += state.submitted;
+        turn.reports.append(&mut state.reports);
         branch.prefix = state.prefix.take();
         if let Some(error) = state.failed.take() {
             let detail = format!("{error} · 未向上游重试");
@@ -74,27 +93,45 @@ impl Lease {
         }
         // A completely delivered tool-only response can leave a valid SDK
         // session without a final answer. Distinguish it from a broken stream.
-        Ok(state
-            .final_text
-            .filter(|_| state.submitted == turn.reports.len()))
+        #[cfg(feature = "fusion-preview")]
+        if let Some(fusion) = self.fusion() {
+            fusion.finish(state.submitted)?;
+            ensure!(
+                complete && state.final_text == Some(true),
+                "Fusion 未完整返回最终回答"
+            );
+        }
+        Ok(state.final_text.filter(|_| complete))
     }
 }
+pub(crate) struct Binding<'a> {
+    pub conversation: &'a str,
+    pub profile: &'a Profile,
+    pub router: Arc<Router>,
+    pub events: Events,
+    pub previous: Option<Prefix>,
+    #[cfg(feature = "fusion-preview")]
+    pub fusion: Option<Arc<crate::fusion::SessionRoute>>,
+}
 impl Adapter {
-    pub(crate) fn bind(
-        self: &Arc<Self>,
-        id: &str,
-        conversation: &str,
-        profile: &Profile,
-        router: Arc<Router>,
-        events: Events,
-        previous: Option<Prefix>,
-    ) -> Result<Lease> {
+    pub(crate) fn bind(self: &Arc<Self>, id: &str, binding: Binding<'_>) -> Result<Lease> {
+        let Binding {
+            conversation,
+            profile,
+            router,
+            events,
+            previous,
+            #[cfg(feature = "fusion-preview")]
+            fusion,
+        } = binding;
         router.available()?;
         let mut bindings = self.active.lock();
         ensure!(!bindings.contains_key(id), "此 Agent 已在处理上一轮");
         #[cfg(test)]
         self.test_sessions.lock().insert(id.into());
         let active = Arc::new(Active {
+            #[cfg(feature = "fusion-preview")]
+            fusion,
             conversation: conversation.into(),
             link: Default::default(),
             profile: profile.clone(),
@@ -153,11 +190,15 @@ pub async fn probe_stage(
     let (tx, _) = crate::events::channel();
     let lease = adapter.bind(
         session,
-        &format!("{session}/{invocation}"),
-        profile,
-        router,
-        tx,
-        None,
+        Binding {
+            conversation: &format!("{session}/{invocation}"),
+            profile,
+            router,
+            events: tx,
+            previous: None,
+            #[cfg(feature = "fusion-preview")]
+            fusion: None,
+        },
     )?;
     let mut response = adapter.send_request(request, ctx).await?;
     let mut body = response.body;
@@ -169,6 +210,53 @@ pub async fn probe_stage(
     });
     Ok(response)
 }
+/// The native judge expects a non-streaming Responses envelope. Our
+/// subscription adapter emits one validated SSE event in each chunk.
+#[cfg(any(feature = "fusion-probe", feature = "fusion-preview"))]
+#[doc(hidden)]
+pub async fn complete_json(mut response: CopilotHttpResponse) -> Result<CopilotHttpResponse> {
+    use futures::StreamExt;
+    while let Some(frame) = response.body.next().await {
+        let bytes = frame?;
+        let s = std::str::from_utf8(&bytes)?;
+        if !s.starts_with("event: response.completed\n") {
+            continue;
+        }
+        let data = s
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut event: Value = serde_json::from_str(&data)?;
+        let result = event["response"].take();
+        ensure!(
+            event["type"] == "response.completed"
+                && result["status"] == "completed"
+                && result["output"].as_array().is_some_and(|items| items
+                    .iter()
+                    .any(|item| item["type"] == "message")
+                    && items.iter().all(|item| matches!(
+                        item["type"].as_str(),
+                        Some("message" | "reasoning")
+                    ))),
+            "Fusion 审查需要完整的文字结果，不能执行工具"
+        );
+        let message = bytes::Bytes::from(serde_json::to_vec(&result)?);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "content-type",
+            http::HeaderValue::from_static("application/json"),
+        );
+        return Ok(CopilotHttpResponse::new(
+            200,
+            None,
+            headers,
+            Box::pin(futures::stream::once(async move { Ok(message) })),
+        ));
+    }
+    anyhow::bail!("missing completed judge response")
+}
+
 impl Active {
     fn fail(&self, error: anyhow::Error) {
         self.router.note_failure(&error.to_string());
@@ -179,7 +267,7 @@ impl Active {
         &self,
         r: &CopilotHttpRequest,
         ctx: &CopilotRequestContext,
-    ) -> Result<(String, Download)> {
+    ) -> Result<(String, Download, bool)> {
         ensure!(
             !self.stop.is_cancelled() && !r.cancel.is_cancelled(),
             "请求已取消"
@@ -200,6 +288,32 @@ impl Active {
         };
         let mut raw: Value = serde_json::from_slice(&r.body)
             .map_err(|_| anyhow::anyhow!("Copilot 请求格式不兼容"))?;
+        #[cfg(feature = "fusion-preview")]
+        let (profile, branch, buffered, stage) = if let Some(f) = &self.fusion {
+            ensure!(
+                !compaction && ctx.parent_agent_id.is_none(),
+                "Fusion 不能确认此辅助请求所属的阶段"
+            );
+            let phase = f.claim(&raw, logical).await?;
+            let buffered = raw["stream"] != true;
+            if buffered {
+                ensure!(
+                    phase.review && (raw["stream"] == false || raw["stream"].is_null()),
+                    "Fusion 请求不支持此响应格式"
+                );
+                raw["stream"] = true.into();
+            }
+            let name = if phase.review {
+                format!("review/{}", phase.profile.selected.model)
+            } else {
+                branch
+            };
+            (phase.profile, name, buffered, Some(phase.label))
+        } else {
+            (self.profile.clone(), branch, false, None)
+        };
+        #[cfg(not(feature = "fusion-preview"))]
+        let (profile, buffered) = (&self.profile, false);
         // Copilot may nominate a different utility model for its built-in
         // summary. Only the user's active subscription model is authorized.
         // Never pass the utility model or its identity through to the plan.
@@ -212,7 +326,10 @@ impl Active {
             None
         };
         let prepared = self.router.prepare(
-            &self.profile,
+            #[cfg(feature = "fusion-preview")]
+            &profile,
+            #[cfg(not(feature = "fusion-preview"))]
+            profile,
             &self.conversation,
             raw,
             &Branch {
@@ -245,7 +362,13 @@ impl Active {
             _=r.cancel.cancelled()=>anyhow::bail!("Copilot 已取消本次请求"),
             result=prepared.open_for((branch == "main").then_some(&self.link))=>result?,
         };
-        Ok((branch, download))
+        #[cfg(feature = "fusion-preview")]
+        let download = {
+            let mut download = download;
+            download.monitor.report.fusion_stage = stage;
+            download
+        };
+        Ok((branch, download, buffered))
     }
     fn respond(
         self: Arc<Self>,
@@ -336,6 +459,47 @@ impl CopilotRequestHandler for Adapter {
         if active.stop.is_cancelled() {
             return Ok(denied());
         }
+        #[cfg(feature = "fusion-preview")]
+        if let Some(f) = &active.fusion {
+            if r.method == "POST" && url.path() == "/model/fusion" {
+                let result = async {
+                    ensure!(
+                        url.query().is_none()
+                            && ctx.agent_invocation_id.is_none()
+                            && ctx.parent_agent_id.is_none()
+                            && !r.headers.contains_key("content-encoding"),
+                        "Fusion 路由格式不受支持"
+                    );
+                    let v = serde_json::from_slice(&r.body).context("Fusion 路由格式未知")?;
+                    f.begin(&v)?;
+                    let response = forward_http(r)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("无法连接 GitHub Fusion 路由"))?;
+                    f.acknowledge(response.status);
+                    Ok::<_, anyhow::Error>(response)
+                }
+                .await;
+                return match result {
+                    Ok(response) => Ok(response),
+                    Err(e) => {
+                        active.fail(e);
+                        Ok(denied())
+                    }
+                };
+            }
+            if r.method == "POST"
+                && matches!(
+                    url.path(),
+                    "/responses" | "/v1/responses" | "/chat/completions" | "/v1/messages"
+                )
+                && ctx.agent_invocation_id.is_some()
+                && ctx.parent_agent_id.is_none()
+                && let Ok(data) = serde_json::from_slice::<Value>(&r.body)
+                && let Some(response) = f.unavailable(&data)
+            {
+                return Ok(response);
+            }
+        }
         if r.method != "POST" || !matches!(url.path(), "/responses" | "/v1/responses") {
             active.fail(anyhow::anyhow!(
                 "Copilot 请求了套餐通道未启用的接口，未发送"
@@ -343,7 +507,23 @@ impl CopilotRequestHandler for Adapter {
             return Ok(denied());
         }
         match active.start(&r, ctx).await {
-            Ok((name, download)) => Ok(active.respond(id.to_string(), name, download, r.cancel)),
+            Ok((name, download, buffered)) => {
+                let response =
+                    Arc::clone(&active).respond(id.to_string(), name, download, r.cancel);
+                #[cfg(feature = "fusion-preview")]
+                if buffered {
+                    return match complete_json(response).await {
+                        Ok(done) => Ok(done),
+                        Err(e) => {
+                            active.fail(e);
+                            Ok(denied())
+                        }
+                    };
+                }
+                #[cfg(not(feature = "fusion-preview"))]
+                debug_assert!(!buffered);
+                Ok(response)
+            }
             Err(e) => {
                 active.fail(e);
                 Ok(denied())

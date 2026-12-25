@@ -83,6 +83,6 @@ cargo test --locked
 
 首次引导会获取并核对两份上游源码、应用最小补丁及安装独立 Runtime。默认单元测试无需登录和付费推理。需要外部账户的验证须明确启用。
 
-本地实验分支另有 [Fusion 路由和双模型交接验证](docs/FUSION-PROBE.md)。它独立于 CLI 和 VS Code 入口，未随 V0.0.1 试用包发布。
+本地实验分支提供 [Fusion 订阅预览和验证记录](docs/FUSION-PROBE.md)。启用 `fusion-preview` 构建后，CLI 和 VS Code 模型菜单会按账号能力提供 Fusion High 或 Max。选择这些实验档位时，GitHub 会收到用于编排的问题和相关历史问题，实际推理只允许当前 ChatGPT 订阅中匹配的 GPT。遇到无法执行的方案，任务可能失败。默认构建和已发布的 V0.0.1 不启用该功能。
 
 [设计与数据流](docs/Copilot-Codex-Cli-V0.0.1.md) · [兼容范围和排错](docs/COMPATIBILITY.md) · [上游版本与升级](docs/UPSTREAM.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [MIT 许可](LICENSE)

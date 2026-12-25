@@ -58,6 +58,10 @@ impl TurnUsage {
             .clone()
             .unwrap_or_else(|| json!({"model":model}));
         let meta = &mut usage["_meta"]["copilotCodex"];
+        #[cfg(feature = "fusion-preview")]
+        if let Some(stage) = &report.fusion_stage {
+            meta["fusionStage"] = json!(stage);
+        }
         meta["cacheHitPercent"] = json!(total.hit_rate());
         meta["reasoningTokens"] = json!(total.reasoning);
         meta["cacheWriteTokens"] = json!(total.written);

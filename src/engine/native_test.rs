@@ -10,6 +10,8 @@ use crate::{
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+#[cfg(feature = "fusion-preview")]
+mod fusion_test;
 mod patch_test;
 mod standard_test;
 

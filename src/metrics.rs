@@ -80,6 +80,9 @@ impl fmt::Display for Tokens {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Report {
+    #[cfg(feature = "fusion-preview")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fusion_stage: Option<String>,
     #[serde(default)]
     pub transfer: Option<Transfer>,
     pub tokens: Tokens,
@@ -140,6 +143,10 @@ pub fn ms(t: Option<u64>) -> String {
 }
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(feature = "fusion-preview")]
+        if let Some(stage) = &self.fusion_stage {
+            writeln!(f, "{stage}")?;
+        }
         write!(
             f,
             "{}\n{} · 本地 {} ms · {} {} ms · 首段 {} · 首次摘要 {} · 工具首段 {} · 正文首字 {} · 耗时 {} ms\n{}",

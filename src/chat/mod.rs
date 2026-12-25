@@ -218,6 +218,11 @@ pub fn usage(r: &Record) -> String {
         text.push_str("\n\n本轮请求（按完成顺序，最近 8 次）");
         let offset = r.last_model_count.saturating_sub(r.last_reports.len());
         for (n, report) in r.last_reports.iter().enumerate() {
+            text.push_str(&format!("\n\n{}", offset + n + 1));
+            #[cfg(feature = "fusion-preview")]
+            if let Some(stage) = &report.fusion_stage {
+                text.push_str(&format!(" · {stage}"));
+            }
             let hit = report
                 .tokens
                 .hit_rate()
@@ -231,8 +236,7 @@ pub fn usage(r: &Record) -> String {
                 .reasoning
                 .map_or("—".to_string(), |n| n.to_string());
             text.push_str(&format!(
-                "\n\n{} · {:.1} 秒 · 首段 {} · 输出 {}（含推理 {}） · 缓存命中 {}",
-                offset + n + 1,
+                " · {:.1} 秒 · 首段 {} · 输出 {}（含推理 {}） · 缓存命中 {}",
                 report.total_ms as f64 / 1000.,
                 crate::metrics::ms(report.first_delta_ms),
                 output,

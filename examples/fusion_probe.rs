@@ -55,6 +55,9 @@ struct Args {
     /// Intersect native Gemini names with agy model IDs from stdin. Metadata only.
     #[arg(long, requires = "family_pool")]
     agy_catalog: bool,
+    /// Only with a simulated rejection. Ask for a replacement after repair fails.
+    #[arg(long,requires="stages",value_parser=["astra","others","escalate"])]
+    repair_offer: Option<String>,
     /// Fixed tasks for comparing native workflow selection (routing only).
     #[arg(long,requires="route_only",value_parser=["review","refactor","race","tests","critique"],conflicts_with="control")]
     scenario: Option<String>,
@@ -414,6 +417,10 @@ async fn phase_failure_only_reports_unavailable_to_runtime() {
 async fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(
+        args.repair_offer.is_none() || args.stages.as_deref() == Some("review-rejected-fixture"),
+        "repair offers require --stages review-rejected-fixture"
+    );
+    ensure!(
         args.family_pool.is_none() || args.tier != "standard",
         "family comparison is limited to High and Max. Standard selects one model via /auto"
     );
@@ -459,6 +466,11 @@ async fn main() -> Result<()> {
         "review requires --tier high --max-calls 2"
     );
     let mut models = plan_models(&args, cwd).await?;
+    #[cfg(feature = "fusion-probe")]
+    let status = after::Status::new(
+        args.repair_offer.as_deref(),
+        models.iter().map(|m| m.slug.as_str()),
+    )?;
     if review_only {
         models.retain(|m| matches!(m.slug.as_str(), DRAFT | JUDGE));
     }
@@ -510,6 +522,8 @@ async fn main() -> Result<()> {
         args.reject_plan
     };
     let obs = Arc::new(Observe {
+        #[cfg(feature = "fusion-probe")]
+        status,
         routes: route::Routes::new(reject),
         #[cfg(feature = "fusion-probe")]
         stages: args
@@ -738,6 +752,8 @@ async fn main() -> Result<()> {
                         validation(e.data["errorMessage"].as_str().unwrap_or_default());
                     }
                     if e.event_type == "session.fusion_resolved" {
+                        println!("escalation available={} reason={} target={}",e.data["escalation"]["available"]==true,
+                            tag(&e.data["escalation"]["unavailableReason"]),tag(&e.data["escalation"]["target"]["modelId"]));
                         if !ids.is_empty(){outside |= !route::resolved(&e.data,&ids);}
                         let mut check = |role: &str, value: &Value| {
                             if value.is_null() {
@@ -805,6 +821,7 @@ async fn main() -> Result<()> {
                     println!("native turn stopped at conditional repair; no answer committed");
                     obs.status.notify(&obs,&session,&fusion_ids).await?;
                     if rejected_fixture {
+                        println!("experiment observed, task outcome=failed");
                         return Ok(());
                     }
                 }

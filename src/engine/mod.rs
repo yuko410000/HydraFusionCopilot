@@ -153,6 +153,14 @@ impl Services {
     }
     async fn agent(&self, model: &str) -> Result<&PlanAgent> {
         let agent = self.plan_runtime().await?;
+        #[cfg(feature = "fusion-preview")]
+        if crate::fusion::tier(model).is_some()
+            && self
+                .ready(Source::ChatGpt)
+                .is_some_and(|catalog| catalog.models.iter().any(|m| m.slug == model))
+        {
+            return Ok(agent);
+        }
         ensure!(
             agent.catalog.models.iter().any(|m| m.slug == model),
             "当前 Copilot Runtime 不支持此订阅模型，未切换到其他模型"
@@ -195,6 +203,14 @@ impl Services {
                             !models.is_empty(),
                             "ChatGPT 订阅和 Copilot Runtime 没有满足当前要求的共同模型"
                         );
+                        #[cfg(feature = "fusion-preview")]
+                        if self.filter.is_empty()
+                            && !self.vision
+                            && let Ok(metadata) = agent.client.rpc().models().list().await
+                            && let Ok(auto) = serde_json::to_value(metadata.auto)
+                        {
+                            crate::fusion::advertise(&mut models, &auto);
+                        }
                         let router = Router::new(&account, Some(plan), self.limit);
                         Ok::<_, anyhow::Error>((Catalog { account, models }, Arc::new(router)))
                     })

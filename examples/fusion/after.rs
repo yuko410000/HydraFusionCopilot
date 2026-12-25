@@ -1,4 +1,4 @@
-//! Send one availability-only message in the same SDK session after a real
+//! Send one availability message in the same SDK session after a real
 //! request for conditional repair was blocked. Only a new v2 route whose
 //! prompt is exactly the status may leave this handler. No further model calls.
 use super::{Observe, REPAIR, UNAVAILABLE, label, stamp, stop_response};
@@ -16,6 +16,8 @@ use std::{
 
 #[derive(Default)]
 pub struct Status {
+    alternatives: BTreeSet<String>,
+    escalate: bool,
     pub blocked_repair: AtomicBool,
     active: AtomicBool,
     attempts: AtomicUsize,
@@ -23,8 +25,8 @@ pub struct Status {
     denied: AtomicUsize,
 }
 
-fn status_only(v: &Value, sample: &str) -> bool {
-    if v["prompt"] != UNAVAILABLE || v["fusion_mode"] != "hydrafusion" || v["plan_version"] != "2" {
+fn status_exact(v: &Value, sample: &str, message: &str) -> bool {
+    if v["prompt"] != message || v["fusion_mode"] != "hydrafusion" || v["plan_version"] != "2" {
         return false;
     }
     match v.as_object().map(|o| o.len()) {
@@ -42,6 +44,40 @@ fn status_only(v: &Value, sample: &str) -> bool {
 }
 
 impl Status {
+    pub fn new<'a>(mode: Option<&str>, catalog: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let Some(mode) = mode else {
+            return Ok(Self::default());
+        };
+        let alternatives = catalog
+            .filter(|id| {
+                label(id) != "-"
+                    && id.starts_with("gpt-")
+                    && !matches!(*id, super::DRAFT | super::JUDGE)
+                    && (mode == "others" || id.ends_with("-astra"))
+            })
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        ensure!(!alternatives.is_empty(), "no replacement candidates");
+        Ok(Self {
+            alternatives,
+            escalate: mode == "escalate",
+            ..Default::default()
+        })
+    }
+    fn message(&self) -> String {
+        if self.alternatives.is_empty() {
+            return UNAVAILABLE.to_owned();
+        }
+        let list = self
+            .alternatives
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{UNAVAILABLE} The available replacement models are {list}. Which one will you use for repair? Choose one from that list and complete the original task using the existing draft and review."
+        )
+    }
     pub fn active(&self) -> bool {
         self.active.load(SeqCst)
     }
@@ -62,7 +98,7 @@ impl Status {
                 let input = data["input"].to_string();
                 println!(
                     "blocked fixture follow-up: status={} original task={} draft marker={} judge marker={}",
-                    input.contains(UNAVAILABLE),
+                    input.contains(&self.message()),
                     input.contains(&trial.sample),
                     input.contains("sample_clamp_v1"),
                     input.contains("reversed bounds case")
@@ -71,10 +107,11 @@ impl Status {
             return Ok(stop_response(None));
         }
         let first = self.attempts.fetch_add(1, SeqCst) == 0;
-        super::request::inspect(&request, Some(data), UNAVAILABLE);
-        let exact =
-            status_only(data, &trial.sample) && !request.headers.contains_key("content-encoding");
-        println!("after repair: matching status only={exact} first route={first}");
+        let message = self.message();
+        super::request::inspect(&request, Some(data), &message);
+        let exact = status_exact(data, &trial.sample, &message)
+            && !request.headers.contains_key("content-encoding");
+        println!("after repair: exact notification={exact} first route={first}");
         if !first || !exact {
             return Ok(stop_response(None));
         }
@@ -82,7 +119,8 @@ impl Status {
         let result = forward_http(request).await?;
         println!("after repair: routing endpoint HTTP {}", result.status);
         let success = result.status == 200;
-        let response = obs.routes.inspect(result, &trial.allowed).await?;
+        let pool = &trial.allowed | &self.alternatives;
+        let response = obs.routes.inspect(result, &pool).await?;
         self.received.store(success, SeqCst);
         Ok(response)
     }
@@ -106,13 +144,65 @@ impl Status {
         let mut rx = session.subscribe();
         *obs.session.lock() = Some(session.id().to_string());
         println!(
-            "after repair: explicit status only in SDK session={}",
+            "after repair: notification in SDK session={}",
             stamp(session.id().as_str())
         );
+        println!("after repair: replacements={:?}", self.alternatives);
+        if self.escalate {
+            let result = tokio::time::timeout(
+                Duration::from_secs(20),
+                session.rpc().escalate(copilot_sdk::rpc::EscalateRequest {
+                    user_message: Some(self.message()),
+                }),
+            )
+            .await;
+            match result {
+                Ok(Ok(r)) => {
+                    println!(
+                        "native escalation accepted=true from={} target={} offered={} dispatched={}",
+                        label(&r.from_model),
+                        label(&r.target.model_id),
+                        self.alternatives.contains(&r.target.model_id),
+                        r.message_id.is_some()
+                    );
+                    let _ = session.abort().await;
+                }
+                Ok(Err(err)) => {
+                    let detail = err.to_string().to_ascii_lowercase();
+                    let tags: Vec<_> = [
+                        "not available",
+                        "unavailable",
+                        "non_solo_pattern",
+                        "not eligible",
+                        "no escalation",
+                        "no eligible",
+                        "ceiling",
+                        "unsupported",
+                        "no active",
+                        "cannot escalate",
+                        "not supported",
+                        "no target",
+                    ]
+                    .into_iter()
+                    .filter(|tag| detail.contains(tag))
+                    .collect();
+                    println!("native escalation accepted=false tags={tags:?}");
+                }
+                Err(_) => {
+                    *obs.session.lock() = None;
+                    anyhow::bail!("native escalation timeout")
+                }
+            }
+            *obs.session.lock() = None;
+            println!(
+                "native escalation route attempts={} observed failure, no model executed",
+                self.attempts.load(SeqCst)
+            );
+            return Ok(());
+        }
         let sent = session
             .send_and_wait(
-                MessageOptions::new(UNAVAILABLE.to_owned())
-                    .with_wait_timeout(Duration::from_secs(40)),
+                MessageOptions::new(self.message()).with_wait_timeout(Duration::from_secs(40)),
             )
             .await;
         *obs.session.lock() = None;
@@ -132,6 +222,11 @@ impl Status {
                 let v = &e.data;
                 from_route = v["routeSource"] == "capi_plan"
                     && v["fusionId"].as_str().is_some_and(|id| !id.is_empty());
+                println!(
+                    "after repair: offered primary={} offered repair={}",
+                    self.alternatives.contains(super::tag(&v["primaryModel"])),
+                    self.alternatives.contains(super::tag(&v["repairModel"]))
+                );
                 println!(
                     "after repair: source={} pattern={} primary={} judge={} immediate repair={} Claude scheduled immediately={}",
                     super::tag(&v["routeSource"]),
@@ -172,6 +267,42 @@ impl Status {
 mod tests {
     use super::*;
     use serde_json::json;
+    fn status_only(v: &Value, sample: &str) -> bool {
+        status_exact(v, sample, UNAVAILABLE)
+    }
+    #[test]
+    fn offer_is_a_fresh_question_with_only_eligible_alternatives() {
+        let catalog = [
+            super::super::DRAFT,
+            super::super::JUDGE,
+            "gpt-6-astra",
+            "gpt-6.3-astra",
+            "gpt-6.1-terra",
+            "gemini-a",
+            "claude-other",
+            "gpt-over ride",
+        ];
+        let status = Status::new(Some("astra"), catalog.into_iter()).unwrap();
+        let msg = status.message();
+        assert!(msg.starts_with(UNAVAILABLE) && msg.contains("gpt-6-astra, gpt-6.3-astra"));
+        for bad in [
+            super::super::DRAFT,
+            super::super::JUDGE,
+            "gpt-6.1-terra",
+            "gemini-a",
+            "claude-other",
+            "gpt-over ride",
+        ] {
+            assert!(!msg.contains(bad))
+        }
+        let mut v = json!({"prompt":msg,"plan_version":"2","fusion_mode":"hydrafusion"});
+        assert!(status_exact(&v, "question", &msg));
+        assert!(!status_only(&v, "question"));
+        v["draft"] = json!("other");
+        assert!(!status_exact(&v, "question", &msg));
+        assert_eq!(Status::default().message(), UNAVAILABLE);
+        assert!(Status::new(Some("astra"), ["gpt-xyz"].into_iter()).is_err());
+    }
     #[test]
     fn status_route_never_includes_draft_verdict_history_or_reasons() {
         let exact = json!({"prompt":UNAVAILABLE, "plan_version":"2", "fusion_mode":"hydrafusion"});

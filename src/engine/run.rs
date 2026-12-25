@@ -134,6 +134,16 @@ impl Conversation {
         let approval_start = self.permissions.elapsed();
         let (source, p) = self.selected()?;
         let compact = visible.trim() == "/compact";
+        #[cfg(feature = "fusion-preview")]
+        let fusion = source == Source::ChatGpt && crate::fusion::tier(&p.selected.model).is_some();
+        #[cfg(feature = "fusion-preview")]
+        if fusion {
+            ensure!(
+                visible == prompt && attachments.is_empty(),
+                "Fusion 预览仅路由当前可见的纯文字问题，请去掉附件或选择普通模型"
+            );
+            ensure!(!compact, "Fusion 预览暂不提供手动压缩，请切回普通模型");
+        }
         ensure!(
             compact || prompt.trim() != "/compact",
             "只有直接输入 /compact 才能压缩会话"
@@ -158,10 +168,33 @@ impl Conversation {
                 if source==Source::ChatGpt{
                     self.services.router().context("请登录 ChatGPT")?.available()?;
                 }
-                self.native_turn(source,&p,prompt,attachments,&events,&mut turn).await
+                let first=self.native_turn((source,&p),prompt,attachments,&events,&mut turn,
+                    #[cfg(feature="fusion-preview")] None).await;
+                #[cfg(feature="fusion-preview")]
+                if fusion && first.is_err() && !cancel.is_cancelled()
+                    && let Some(recovery)=self.lease.as_ref().and_then(|lease|lease.recovery(prompt))
+                {
+                    // Only a confirmed denied repair can start a successor.
+                    // Keep the same native session, but bind a new SDK turn.
+                    if let Some(lease)=self.lease.take(){
+                        let _=lease.finish(&mut turn,&mut self.branch);
+                    }
+                    self.services.router().context("请登录 ChatGPT")?.available()?;
+                    let _=events.send(Event::Activity("Fusion 修复模型不可用，正在请求 GitHub 重新编排".into()));
+                    let notice=recovery.notice.clone();
+                    turn.answer.clear();
+                    return self.native_turn((source,&p),&notice,Vec::new(),&events,&mut turn,Some(recovery)).await;
+                }
+                first
             }=>result
         };
         let mut incomplete = false;
+        #[cfg(feature = "fusion-preview")]
+        let successor = self
+            .lease
+            .as_ref()
+            .and_then(|l| l.fusion())
+            .and_then(|f| f.successor());
         if let Some(lease) = self.lease.take() {
             match lease.finish(&mut turn, &mut self.branch) {
                 Err(e) if !cancel.is_cancelled() => result = Err(e),
@@ -265,6 +298,13 @@ impl Conversation {
                 },
                 native_id.clone(),
             );
+            #[cfg(feature = "fusion-preview")]
+            if let Some((notice, _)) = &successor
+                && result.is_ok()
+                && !self.record.history.fusion_notices.contains(notice)
+            {
+                self.record.history.fusion_notices.push(notice.clone());
+            }
         }
         self.record.save(&self.services.root)?;
         result.map_err(|error| {
@@ -280,17 +320,27 @@ impl Conversation {
             "{} 已保留本次 Copilot 会话，未自动重试。",
             crate::metrics::EMPTY_TURN
         );
+        // Do not publish a Fusion draft or announce a successful reroute
+        // until SDK completion, subscription usage and persistence all agree.
+        #[cfg(feature = "fusion-preview")]
+        if fusion {
+            if let Some((_, caption)) = successor {
+                let _ = events.send(Event::Text(caption));
+            }
+            let _ = events.send(Event::Text(turn.answer.clone()));
+        }
         Ok(turn)
     }
     async fn native_turn(
         &mut self,
-        source: Source,
-        p: &Profile,
+        selection: (Source, &Profile),
         prompt: &str,
         attachments: Vec<Attachment>,
         events: &Events,
         turn: &mut Turn,
+        #[cfg(feature = "fusion-preview")] recovery: Option<crate::fusion::Recovery>,
     ) -> Result<String> {
+        let (source, p) = selection;
         let services = self.services.clone();
         let (catalog, client, adapter, mode) = match source {
             Source::ChatGpt => {
@@ -314,9 +364,22 @@ impl Conversation {
         let model = &p.selected.model;
         let branch = format!("{}/{model}", source.id());
         let key = format!("{branch}/{}/{}", p.selected.effort, p.selected.context);
-        if self.native.as_ref().is_none_or(|(k, s)| {
-            *k != key || self.record.history.native_session.as_deref() != Some(s.id().as_str())
-        }) {
+        #[cfg(feature = "fusion-preview")]
+        let follow_up = recovery.is_some();
+        #[cfg(feature = "fusion-preview")]
+        if follow_up {
+            ensure!(
+                self.native.as_ref().is_some_and(|(k, _)| *k == key),
+                "原 Fusion 会话已改变，已停止重排"
+            );
+        }
+        #[cfg(not(feature = "fusion-preview"))]
+        let follow_up = false;
+        if !follow_up
+            && self.native.as_ref().is_none_or(|(k, s)| {
+                *k != key || self.record.history.native_session.as_deref() != Some(s.id().as_str())
+            })
+        {
             if let Some((_, s)) = self.native.take() {
                 let _ = s.disconnect().await;
             }
@@ -353,15 +416,37 @@ impl Conversation {
         }
         let (_, session) = self.native.as_ref().context("Copilot 尚未就绪")?;
         self.record.history.agent_owner = Some(catalog.account.clone());
+        #[cfg(feature = "fusion-preview")]
+        let route = if adapter.is_some() && crate::fusion::tier(model).is_some() {
+            let models = &services.plans.get().context("ChatGPT 目录不可用")?.0.models;
+            Some(Arc::new(crate::fusion::SessionRoute::new(
+                p,
+                models,
+                prompt,
+                &self.record.history,
+                events.clone(),
+                recovery,
+            )?))
+        } else {
+            None
+        };
+        #[cfg(feature = "fusion-preview")]
+        let buffered = route.is_some();
+        #[cfg(not(feature = "fusion-preview"))]
+        let buffered = false;
         if let Some(adapter) = adapter {
             let router = services.plans.get().context("请先连接 ChatGPT")?.1.clone();
             self.lease = Some(adapter.bind(
                 session.id().as_str(),
-                &self.record.id,
-                p,
-                router,
-                events.clone(),
-                self.branch.prefix.clone(),
+                crate::adapter::Binding {
+                    conversation: &self.record.id,
+                    profile: p,
+                    router,
+                    events: events.clone(),
+                    previous: self.branch.prefix.clone(),
+                    #[cfg(feature = "fusion-preview")]
+                    fusion: route.clone(),
+                },
             )?);
         }
         let mut rx = session.subscribe();
@@ -402,6 +487,7 @@ impl Conversation {
         let start = Instant::now();
         let mut last_message = String::new();
         let mut calls = HashMap::new();
+        let mut completed_calls = std::collections::HashSet::new();
         // Consume the SDK's existing stream. Never collect the arguments
         // here: patches and command lines can be large and sensitive.
         let mut inputs = HashMap::new();
@@ -429,8 +515,18 @@ impl Conversation {
                 event=rx.recv(),if live=>{
                     let Ok(e)=event else{live=false; summarizing=false; if let Some(r)=response.take(){break r;} continue;};
                     let data=e.data;
+                    #[cfg(feature="fusion-preview")]
+                    if let Some(fusion)=&route {
+                        fusion.observe(&e.event_type,&data);
+                    }
                     let root = e.agent_id.as_deref().is_none_or(str::is_empty);
                     let id=data["toolCallId"].as_str().unwrap_or_default().to_string();
+                    // Runtime can replay the draft's tool events while
+                    // reconciling a failed repair. Do not replay them in AHP.
+                    if buffered && completed_calls.contains(&id)
+                        && matches!(e.event_type.as_str(),"assistant.tool_call_delta"|"tool.execution_start"|"tool.execution_complete"){
+                        continue;
+                    }
                     let elapsed=start.elapsed().as_millis() as u64;
                     match e.event_type.as_str(){
                         "session.compaction_start"=>{
@@ -446,7 +542,7 @@ impl Conversation {
                         }
                         "session.usage_info" if root=>observe_usage(data, &mut self.record, events),
                         "session.error" if root && data["errorCode"]=="empty_turn"=>empty_turn=true,
-                        "assistant.message_delta" if root=>{
+                        "assistant.message_delta" if root && !buffered=>{
                             if let Some(text)=data["deltaContent"].as_str().filter(|s|!s.is_empty()){
                                 turn.answer.push_str(text);
                                 let _=events.send(Event::Text(text.to_owned()));
@@ -480,6 +576,7 @@ impl Conversation {
                             let _=events.send(Event::ToolStart{id,name:data["toolName"].as_str().unwrap_or("Copilot").into()});
                         }
                         "tool.execution_complete"=>{
+                            if buffered && !id.is_empty(){completed_calls.insert(id.clone());}
                             let ms=calls.remove(&id).map(|s|s.elapsed().as_millis() as u64).unwrap_or(0);
                             turn.tool_ms+=ms;
                             let _=events.send(Event::ToolEnd{id,ok:data["success"]==true,ms});
@@ -511,6 +608,16 @@ impl Conversation {
                 break r;
             }
         };
+        #[cfg(feature = "fusion-preview")]
+        if let Some(fusion) = &route {
+            while let Ok(Ok(e)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            {
+                fusion.observe(&e.event_type, &e.data);
+            }
+            if result.is_ok() {
+                fusion.verify_result()?
+            }
+        }
         let reply = result.map_err(|e| {
             if !e.is_transport_failure()
                 && (empty_turn
@@ -541,7 +648,9 @@ impl Conversation {
             if turn.answer.trim().is_empty() {
                 return Err(NoReply.into());
             }
-            let _ = events.send(Event::Text(turn.answer.clone()));
+            if !buffered {
+                let _ = events.send(Event::Text(turn.answer.clone()));
+            }
         }
         update_context(session, &mut self.record).await;
         Ok(session.id().to_string())

@@ -98,6 +98,119 @@ async fn complete(ws: &mut Peer, chat: &str, approve: Option<bool>) -> Result<Ve
     }
 }
 
+#[cfg(feature = "fusion-preview")]
+pub(crate) async fn fusion_round_trip(service: Arc<Services>, task: &str) -> Result<()> {
+    let host = Host::new(
+        service,
+        copilot_codex_cli::agent::Integration {
+            available_tools: Some(vec![]),
+            ..Default::default()
+        },
+    )?;
+    let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = socket.local_addr()?;
+    let key = Uuid::new_v4().simple().to_string();
+    let url = format!("ws://{address}/?tkn={key}");
+    let listener = tokio::spawn(listen(host.clone(), socket, key.into()));
+    let run = async {
+        let (mut ws, _) = connect_async(url).await?;
+        let init = call(
+            &mut ws,
+            "initialize",
+            json!({
+                "clientId":"fusion-fixture","protocolVersions":["1.1.0"],
+                "channel":"ahp-root://","initialSubscriptions":["ahp-root://"]
+            }),
+        )
+        .await?;
+        let _: InitializeResult = serde_json::from_value(init.clone())?;
+        let agent = &init["snapshots"][0]["state"]["agents"][0];
+        let selected = "chatgpt:@fusion-high";
+        let model = agent["models"]
+            .as_array()
+            .context("missing catalog")?
+            .iter()
+            .find(|m| m["id"] == selected)
+            .context("Fusion missing from AHP")?;
+        assert!(model["configSchema"]["properties"]["thinkingLevel"].is_null());
+        assert_eq!(model["supportsVision"], false);
+        let session = format!("ahp-session:/{}", Uuid::new_v4());
+        call(
+            &mut ws,
+            "createSession",
+            json!({"channel":session,"provider":agent["provider"],
+            "workingDirectories":[init["defaultDirectory"]]}),
+        )
+        .await?;
+        let s = call(&mut ws, "subscribe", json!({"channel":session})).await?;
+        let chat = s["snapshot"]["state"]["defaultChat"]
+            .as_str()
+            .context("missing chat")?;
+        let c = call(&mut ws, "subscribe", json!({"channel":chat})).await?;
+        let _: ChatState = serde_json::from_value(c["snapshot"]["state"].clone())?;
+        for (seq, prompt) in [task, "/usage"].iter().enumerate() {
+            send(
+                &mut ws,
+                json!({"jsonrpc":"2.0","method":"dispatchAction","params":{
+                "channel":chat,"clientSeq":seq+1,"action":{"type":"chat/turnStarted",
+                "turnId":format!("fusion-{seq}"),"startedAt":"2026-12-25T11:00:00Z",
+                "message":{"origin":{"kind":"user"},"text":prompt,
+                "model":{"id":selected,"config":{"contextSize":272000}}}}}}),
+            )
+            .await?;
+            let seen = complete(&mut ws, chat, None).await?;
+            anyhow::ensure!(
+                seen.last()
+                    .is_some_and(|a| a["type"] == "chat/turnComplete"),
+                "AHP did not confirm completion"
+            );
+            let text = seen
+                .iter()
+                .filter_map(|a| match a["type"].as_str()? {
+                    "chat/responsePart" if a["part"]["kind"] == "markdown" => {
+                        a["part"]["content"].as_str()
+                    }
+                    "chat/delta" => a["content"].as_str(),
+                    _ => None,
+                })
+                .collect::<String>();
+            let stages = seen
+                .iter()
+                .filter_map(|a| a["usage"]["_meta"]["copilotCodex"]["fusionStage"].as_str())
+                .collect::<Vec<_>>();
+            let expected = [
+                "Fusion · 起草 · gpt-6.2-sol",
+                "Fusion · 审查 · gpt-6-luna",
+                "Fusion 重排 · 生成 · gpt-6.2-sol",
+            ];
+            if seq == 0 {
+                assert_eq!(stages, expected);
+                assert_eq!(text.matches("sample_clamp_v2").count(), 1);
+                assert!(text.contains("已重新编排并完成") && text.contains("gpt-6.2-sol"));
+                assert!(!text.contains("sample_clamp_v1") && !text.contains("REVIEW_ONLY"));
+            } else {
+                assert!(stages.is_empty() && expected.iter().all(|s| text.contains(s)));
+            }
+        }
+        start(&mut ws, chat, 3, 272000, "Now continue normally.").await?;
+        let next = complete(&mut ws, chat, None).await?;
+        assert_eq!(
+            next.last().context("missing ordinary turn")?["type"],
+            "chat/turnComplete"
+        );
+        assert!(
+            next.iter()
+                .any(|a| a["part"]["content"] == "REGULAR_OK" || a["content"] == "REGULAR_OK")
+        );
+        ws.close(None).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    host.stop();
+    listener.await??;
+    run
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires pinned Copilot runtime"]
 async fn websocket_models_permissions_reconnect_and_cancel() -> Result<()> {

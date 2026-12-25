@@ -10,6 +10,8 @@ publish = false
 [features]
 # The experimental example is separate from the distributed CLI.
 fusion-probe = []
+# Local opt-in. Default builds never advertise Fusion plan models.
+fusion-preview = []
 
 [dependencies]
 ahp = "=1.1.0"

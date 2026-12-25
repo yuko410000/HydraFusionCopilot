@@ -207,7 +207,7 @@ impl Inference for Fake {
     }
 }
 
-mod agent_host;
+pub(crate) mod agent_host;
 mod benchmark;
 mod cache;
 mod runtime;
