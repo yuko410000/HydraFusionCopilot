@@ -48,6 +48,7 @@ impl Status {
     pub async fn intercept(
         &self,
         obs: &Observe,
+        trial: &super::Trial,
         request: CopilotHttpRequest,
         data: &Value,
         is_route: bool,
@@ -62,7 +63,7 @@ impl Status {
                 println!(
                     "blocked fixture follow-up: status={} original task={} draft marker={} judge marker={}",
                     input.contains(UNAVAILABLE),
-                    input.contains(&obs.sample),
+                    input.contains(&trial.sample),
                     input.contains("sample_clamp_v1"),
                     input.contains("reversed bounds case")
                 );
@@ -72,7 +73,7 @@ impl Status {
         let first = self.attempts.fetch_add(1, SeqCst) == 0;
         super::request::inspect(&request, Some(data), UNAVAILABLE);
         let exact =
-            status_only(data, &obs.sample) && !request.headers.contains_key("content-encoding");
+            status_only(data, &trial.sample) && !request.headers.contains_key("content-encoding");
         println!("after repair: matching status only={exact} first route={first}");
         if !first || !exact {
             return Ok(stop_response(None));
@@ -81,7 +82,7 @@ impl Status {
         let result = forward_http(request).await?;
         println!("after repair: routing endpoint HTTP {}", result.status);
         let success = result.status == 200;
-        let response = obs.routes.inspect(result, &obs.allowed).await?;
+        let response = obs.routes.inspect(result, &trial.allowed).await?;
         self.received.store(success, SeqCst);
         Ok(response)
     }

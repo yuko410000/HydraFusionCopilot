@@ -52,8 +52,11 @@ impl Routes {
             ids.iter().filter(|s| !s.starts_with("gpt-")).count()
         );
     }
+    pub fn request_count(&self) -> usize {
+        self.requested.load(Ordering::SeqCst)
+    }
     pub fn report(&self) {
-        let requests = self.requested.load(Ordering::SeqCst);
+        let requests = self.request_count();
         println!(
             "forwarded routes={requests} new requests={} rejected plans={} fully compatible replies={}",
             requests.saturating_sub(1),
@@ -155,7 +158,7 @@ fn slots(node: &Value, escalation: bool, allowed: &BTreeSet<String>, stats: &mut
                     stats.total += 1;
                     stats.optional_claude_repair |=
                         nested && node["role"] == "repair" && word.starts_with("claude-");
-                    let valid = allowed.contains(word) && word.starts_with("gpt-");
+                    let valid = permitted(word, allowed);
                     stats.outside += usize::from(!valid);
                     println!(
                         "route candidate role={} field={} model={} escalation={nested} allowed={valid}",
@@ -171,14 +174,14 @@ fn slots(node: &Value, escalation: bool, allowed: &BTreeSet<String>, stats: &mut
     }
 }
 
+// This checks membership for observation. Stage execution separately requires GPT.
+fn permitted(model: &str, allowed: &BTreeSet<String>) -> bool {
+    (model.starts_with("gpt-") || model.starts_with("gemini-")) && allowed.contains(model)
+}
 /// Require the Runtime's actual planned models to match the authorized set too.
 /// This includes fallback/follow-up models supplied only by the Runtime.
 pub fn resolved(v: &Value, allowed: &BTreeSet<String>) -> bool {
-    let permits = |value: &Value| {
-        value
-            .as_str()
-            .is_some_and(|m| m.starts_with("gpt-") && allowed.contains(m))
-    };
+    let permits = |value: &Value| value.as_str().is_some_and(|m| permitted(m, allowed));
     if v["routeSource"] != "capi_plan" || !permits(&v["primaryModel"]) {
         return false;
     }
@@ -214,6 +217,13 @@ mod tests {
     use serde_json::json;
     fn allowed() -> BTreeSet<String> {
         BTreeSet::from(["gpt-fake".into()])
+    }
+    #[test]
+    fn gemini_can_match_an_observed_plan_but_never_a_gpt_only_plan() {
+        let mixed = BTreeSet::from(["gpt-fake".into(), "gemini-sample".into()]);
+        let plan = json!({"steps":[{"role":"draft","model_id":"gpt-fake"},{"role":"critic","model_id":"gemini-sample"}]});
+        assert!(check(&plan, &mixed));
+        assert!(!check(&plan, &allowed()));
     }
     #[test]
     fn single_may_still_name_claude_for_conditional_repair() {

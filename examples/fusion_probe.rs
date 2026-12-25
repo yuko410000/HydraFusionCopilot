@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeSet,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -33,6 +33,8 @@ const UNAVAILABLE: &str = "claude-opus-5.5 is unavailable.";
 #[path = "fusion/stages.rs"]
 mod stages;
 
+#[path = "fusion/family.rs"]
+mod family;
 #[path = "fusion/request.rs"]
 mod request;
 #[path = "fusion/route.rs"]
@@ -43,8 +45,18 @@ const JUDGE: &str = "gpt-6-luna";
 
 #[derive(Parser)]
 struct Args {
+    /// Compare eligible GitHub families in a fresh High or Max routing-only session.
+    /// GPT IDs must also be in the ChatGPT plan. No Google credentials are used.
+    #[arg(long,value_enum,requires="route_only",conflicts_with_all=["gpt_only","reference","astra_only","one_turn","observe","stages"])]
+    family_pool: Option<family::Pool>,
+    /// Also name the requested pool in the fixed synthetic task (diagnostic only).
+    #[arg(long, requires = "family_pool")]
+    describe_pool: bool,
+    /// Intersect native Gemini names with agy model IDs from stdin. Metadata only.
+    #[arg(long, requires = "family_pool")]
+    agy_catalog: bool,
     /// Fixed tasks for comparing native workflow selection (routing only).
-    #[arg(long,requires="route_only",value_parser=["review","refactor","race","tests"],conflicts_with="control")]
+    #[arg(long,requires="route_only",value_parser=["review","refactor","race","tests","critique"],conflicts_with="control")]
     scenario: Option<String>,
     /// Run the length-matched neutral control or request only Sol.
     #[arg(long,requires_all=["route_only","gpt_only"],value_parser=["neutral","sol"],conflicts_with="prompt_policy")]
@@ -96,7 +108,7 @@ async fn plan_models(
     args: &Args,
     cwd: &std::path::Path,
 ) -> Result<Vec<copilot_codex_cli::catalog::Model>> {
-    if !args.gpt_only && args.stages.is_none() {
+    if !args.gpt_only && args.stages.is_none() && !args.family_pool.is_some_and(family::Pool::gpt) {
         return Ok(Vec::new());
     }
     let account = auth::Auth::new(&storage::home()?, "default", auth::client()?)?;
@@ -176,10 +188,16 @@ impl PermissionHandler for Deny {
         PermissionResult::user_not_available()
     }
 }
+struct Trial {
+    sample: String,
+    allowed: BTreeSet<String>,
+    family_only: bool,
+}
 #[derive(Default)]
 struct Observe {
     routes: route::Routes,
-    sample: String,
+    // Installed once, after the native catalog is known, before creating the session.
+    trial: OnceLock<Trial>,
     #[cfg(feature = "fusion-probe")]
     stages: Option<stages::Stages>,
     #[cfg(feature = "fusion-probe")]
@@ -189,7 +207,6 @@ struct Observe {
     session: parking_lot::Mutex<Option<String>>,
     blocked: AtomicUsize,
     mismatched: AtomicUsize,
-    allowed: BTreeSet<String>,
 }
 #[async_trait::async_trait]
 impl CopilotRequestHandler for Observe {
@@ -211,9 +228,23 @@ impl CopilotRequestHandler for Observe {
             return Err(reject());
         }
         let path = u.path();
+        let metadata = r.method == "GET"
+            && r.body.is_empty()
+            && (matches!(path, "/models" | "/meta") || path.ends_with("/policy"));
+        if metadata {
+            let endpoint = match path {
+                "/meta" => "/meta",
+                "/models" => "/models",
+                _ => "/policy",
+            };
+            let response = forward_http(r).await?;
+            println!("GET {endpoint} status={}", response.status);
+            return Ok(response);
+        }
+        let trial = self.trial.get().ok_or_else(reject)?;
         let parsed = serde_json::from_slice::<Value>(&r.body).ok();
         if r.method == "POST" && (path == "/auto" || path == "/model/fusion" && parsed.is_none()) {
-            request::inspect(&r, parsed.as_ref(), &self.sample);
+            request::inspect(&r, parsed.as_ref(), &trial.sample);
         }
         let data = parsed.unwrap_or_default();
         let route = if path.len() <= 64
@@ -235,9 +266,6 @@ impl CopilotRequestHandler for Observe {
             c.session_id.is_some(),
             c.agent_invocation_id.is_some()
         );
-        let metadata = r.method == "GET"
-            && r.body.is_empty()
-            && (matches!(path, "/models" | "/meta") || path.ends_with("/policy"));
         let bound = c.session_id.is_some() && *self.session.lock() == c.session_id;
         if r.method == "POST" {
             if !bound {
@@ -256,25 +284,27 @@ impl CopilotRequestHandler for Observe {
             && data.is_object()
             && data["model"].is_null();
         #[cfg(feature = "fusion-probe")]
-        if self.status.active() && !metadata {
+        if self.status.active() && !trial.family_only {
             return self
                 .status
-                .intercept(self, r, &data, bound && routing)
+                .intercept(self, trial, r, &data, bound && routing)
                 .await;
         }
         #[cfg(feature = "fusion-probe")]
         if let Some(stages) = &self.stages
+            && !trial.family_only
             && bound
             && (self.routes.accepted() || stages.review_only())
             && r.method == "POST"
             && matches!(path, "/responses" | "/v1/responses")
-            && self.allowed.contains(model)
+            && model.starts_with("gpt-")
+            && trial.allowed.contains(model)
             && c.agent_invocation_id.is_some()
             && c.parent_agent_id.is_none()
             && !r.cancel.is_cancelled()
             && !c.cancel.is_cancelled()
         {
-            match stages.send(r, c, &data, &self.sample).await {
+            match stages.send(r, c, &data, &trial.sample).await {
                 Ok(response) => return Ok(response),
                 Err(_) => {
                     self.blocked.fetch_add(1, Ordering::SeqCst);
@@ -283,24 +313,28 @@ impl CopilotRequestHandler for Observe {
             }
             return Ok(stop_response(None));
         }
-        let inference = self.github_inference
+        let inference = !trial.family_only
+            && self.github_inference
             && matches!(path, "/responses" | "/v1/responses" | "/chat/completions")
             && model != "-"
-            && (self.allowed.is_empty() || self.allowed.contains(model));
-        if !metadata
-            && (!bound
-                || r.method != "POST"
-                || !(routing || inference)
-                || self
-                    .left
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_err())
+            && (trial.allowed.is_empty() || trial.allowed.contains(model));
+        let routing = routing
+            && (!trial.family_only
+                || (!r.headers.contains_key("content-encoding")
+                    && family::exact_request(&data, &trial.sample)));
+        if !bound
+            || r.method != "POST"
+            || !(routing || inference)
+            || self
+                .left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_err()
         {
             self.blocked.fetch_add(1, Ordering::SeqCst);
             println!("blocked before forwarding {route}");
             let unavailable = (bound
                 && model != "-"
-                && !self.allowed.contains(model)
+                && !trial.allowed.contains(model)
                 && !model.starts_with("gpt-"))
             .then_some(model);
             #[cfg(feature = "fusion-probe")]
@@ -315,13 +349,13 @@ impl CopilotRequestHandler for Observe {
             return Ok(stop_response(unavailable));
         }
         if routing {
-            request::inspect(&r, Some(&data), &self.sample);
+            request::inspect(&r, Some(&data), &trial.sample);
             self.routes.request(&r.body, &data);
         }
         let result = forward_http(r).await?;
         println!("{route} status={}", result.status);
         if routing {
-            self.routes.inspect(result, &self.allowed).await
+            self.routes.inspect(result, &trial.allowed).await
         } else {
             Ok(result)
         }
@@ -380,12 +414,29 @@ async fn phase_failure_only_reports_unavailable_to_runtime() {
 async fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(
+        args.family_pool.is_none() || args.tier != "standard",
+        "family comparison is limited to High and Max. Standard selects one model via /auto"
+    );
+    let agy = if args.agy_catalog {
+        ensure!(
+            args.family_pool != Some(family::Pool::Gpt),
+            "select a pool with Gemini"
+        );
+        Some(family::read_catalog()?)
+    } else {
+        None
+    };
+    ensure!(
         args.stages.is_none() || cfg!(feature = "fusion-probe"),
         "build with --features fusion-probe"
     );
     ensure!(
-        !args.route_only || args.gpt_only || args.astra_only || args.reference,
-        "select --gpt-only or --astra-only"
+        !args.route_only
+            || args.gpt_only
+            || args.astra_only
+            || args.reference
+            || args.family_pool.is_some(),
+        "select --gpt-only, --astra-only, --reference or --family-pool"
     );
     let dir = tempfile::tempdir()?;
     let cwd = dir.path();
@@ -433,6 +484,14 @@ async fn main() -> Result<()> {
         Some("refactor")=>format!("Refactor the clamp helper across math.js, renderer.js and controls.js. Keep the API stable, handle reversed bounds and NaN, add regression tests and review the change for edge cases. Existing code: {code}"),
         Some("race")=>"Debug this intermittent failure: two callers share a Promise in a cache. Cancelling either aborts both, and after invalidation the previous request sometimes replaces a newer result. Design a minimal fix, explain the invariant, and include a deterministic concurrency test. Review the fix independently before returning it.".to_string(),
         Some("tests")=>format!("Write unit tests for this JavaScript function. {code}"),
+        Some("critique")=>concat!(
+            "Design an online migration from a mutable stock table to an append-only inventory ledger for a retail app. ",
+            "Old and new writers coexist. Events may be redelivered or reordered and two regions may be partitioned for hours. ",
+            "The service must preserve accepted orders, support rollback during backfill and avoid overselling. ",
+            "Draft the algorithm and schema, then have two independent reviewers critique the design in parallel, ",
+            "one looking for a concurrency counterexample and the other for a rollback failure. ",
+            "Revise the draft based on their critiques. State any impossible guarantees, give invariants and tests."
+        ).to_owned(),
         _=>format!("Review sample.js. Fix clamp for lo <= hi. Two tests. No tools. 60 words. {code}"),
     };
     if args.control.as_deref() == Some("sol") {
@@ -451,7 +510,6 @@ async fn main() -> Result<()> {
         args.reject_plan
     };
     let obs = Arc::new(Observe {
-        sample,
         routes: route::Routes::new(reject),
         #[cfg(feature = "fusion-probe")]
         stages: args
@@ -459,7 +517,6 @@ async fn main() -> Result<()> {
             .as_deref()
             .map(|mode| stages::Stages::new(models, mode, args.max_calls))
             .transpose()?,
-        allowed: ids.clone(),
         github_inference: args.one_turn,
         ..Default::default()
     });
@@ -468,6 +525,37 @@ async fn main() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("runtime unavailable"))?;
     let run = async {
         let meta = client.rpc().models().list().await?;
+        if let Some(pool) = args.family_pool {
+            let native = serde_json::to_value(meta.models)?;
+            ids = pool.select(
+                &ids,
+                native
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("invalid catalog"))?,
+            )?;
+            if let Some(agy) = &agy {
+                family::intersect(&mut ids, agy)?;
+            }
+            if args.describe_pool {
+                let list = ids.iter().cloned().collect::<Vec<_>>().join(", ");
+                let note = format!(
+                    "For this routing test, choose all roles including review, repair and fallback only from: {list}. "
+                );
+                sample.insert_str(0, &note);
+            }
+            println!(
+                "family={pool:?} named_in_prompt={} routing only, no subscription inference",
+                args.describe_pool
+            );
+        }
+        obs.trial
+            .set(Trial {
+                sample,
+                allowed: ids.clone(),
+                family_only: args.family_pool.is_some(),
+            })
+            .map_err(|_| anyhow::anyhow!("duplicate trial"))?;
+        let trial = obs.trial.get().expect("installed before session creation");
         let tiers = serde_json::to_value(meta.auto)?;
         let mut enabled = false;
         for t in tiers["tiers"].as_array().into_iter().flatten() {
@@ -511,7 +599,10 @@ async fn main() -> Result<()> {
         );
         o.tools = o.tools.with_available_tools(Vec::<String>::new());
         o.state = o.state.with_enable_cross_session_store(false);
-        let policy = args.gpt_only || args.astra_only || (args.stages.is_some() && !review_only);
+        let policy = args.family_pool.is_some()
+            || args.gpt_only
+            || args.astra_only
+            || (args.stages.is_some() && !review_only);
         if policy && !args.dynamic_policy {
             println!("policy allowed_models={ids:?}");
             o.policy = o.policy.with_allowed_models(ids.iter().cloned());
@@ -552,6 +643,11 @@ async fn main() -> Result<()> {
                 ensure!(!effective.is_empty() && effective.iter().all(|m|ids.contains(m)), "dynamic policy mismatch");
             }
             let catalog = session.rpc().model().list().await?;
+            if trial.family_only {
+                let effective=catalog.list.iter().filter_map(|m|m["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+                println!("family effective models={effective:?}");
+                ensure!(effective==ids && effective.len()==catalog.list.len(),"session policy mismatch");
+            }
             if review_only {
                 ensure!([DRAFT, JUDGE].iter().all(|model|catalog.list.iter().any(|m|m["id"] == *model)), "both Fusion models are required");
             }
@@ -585,14 +681,16 @@ async fn main() -> Result<()> {
             }
             let mut rx = session.subscribe();
             *obs.session.lock() = Some(id.to_string());
-            if args.route_only {
+            if trial.family_only {
+                obs.left.store(1, Ordering::SeqCst);
+            } else if args.route_only {
                 obs.left.store(3, Ordering::SeqCst);
             } else if args.stages.is_some() {
                 obs.left.store(1, Ordering::SeqCst);
             } else if args.one_turn {
                 obs.left.store(5, Ordering::SeqCst);
             }
-            let prompt = obs.sample.clone();
+            let prompt = trial.sample.clone();
             let wait = if matches!(args.stages.as_deref(),Some("chatgpt"|"review-chatgpt")) {240} else {45};
             let pending = session.send_and_wait(MessageOptions::new(prompt).with_wait_timeout(Duration::from_secs(wait)));
             tokio::pin!(pending);
@@ -617,6 +715,7 @@ async fn main() -> Result<()> {
             obs.left.store(0, Ordering::SeqCst);
             *obs.session.lock() = None;
             let mut resolved = false;
+            let mut invalid_plan = false;
             let mut phases = 0;
             let mut outside = false;
             let mut fusion_ids=BTreeSet::new();
@@ -635,6 +734,7 @@ async fn main() -> Result<()> {
                     phases += usize::from(e.event_type == "assistant.fusion_phase_started");
                     if e.event_type=="assistant.fusion_phase_failed"{let msg=e.data["errorMessage"].as_str().unwrap_or_default();println!("local model denial relayed={} named_models={:?}",msg.contains(" is unavailable.")||msg.contains("local_model_unavailable"),names(msg));}
                     if e.event_type == "session.fusion_route_failed" {
+                        invalid_plan |= e.data["reason"]=="invalid_response";
                         validation(e.data["errorMessage"].as_str().unwrap_or_default());
                     }
                     if e.event_type == "session.fusion_resolved" {
@@ -714,7 +814,12 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             if args.observe || args.route_only {
-                let eligibility = if !resolved {
+                if trial.family_only {
+                    ensure!(obs.routes.request_count()==1 && (resolved || invalid_plan), "family test route not observed");
+                }
+                let eligibility = if !resolved && invalid_plan {
+                    "runtime-rejected"
+                } else if !resolved {
                     "not-resolved"
                 } else if ids.is_empty() {
                     "reference"
@@ -743,6 +848,12 @@ async fn main() -> Result<()> {
     result.map_err(|e| {
         let s = e.to_string().to_lowercase();
         let category = [
+            "no matching gemini",
+            "family test route not observed",
+            "no eligible gemini model",
+            "no common gpt model",
+            "session policy mismatch",
+            "handler boundary not observed",
             "conditional repair unavailable",
             "no status route received",
             "unconfirmed follow-up route",
