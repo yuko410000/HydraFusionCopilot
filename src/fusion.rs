@@ -20,6 +20,7 @@ mod strict;
 #[cfg(test)]
 mod tests;
 mod upgrade;
+pub(crate) use upgrade::ReviewOffer;
 
 const HIGH: &str = "@fusion-high";
 const GPT: &str = "@fusion-gpt";
@@ -63,6 +64,7 @@ pub(crate) fn advertise(models: &mut Vec<Model>, auto: &Value) {
             vision: false,
             efforts: Vec::new(),
             supports_summary: false,
+            supports_verbosity: false,
             ..aggregate.clone()
         });
     }
@@ -75,6 +77,7 @@ pub(crate) fn advertise(models: &mut Vec<Model>, auto: &Value) {
             vision: false,
             efforts: Vec::new(),
             supports_summary: false,
+            supports_verbosity: false,
             ..aggregate
         });
     }
@@ -108,7 +111,7 @@ pub(crate) struct Recovery {
     original: String,
     draft: Option<String>,
     review: Option<review::Review>,
-    blocked: String,
+    from_model: String,
     upgrade: Option<Value>,
     alternate: Option<RejectedPlan>,
 }
@@ -132,13 +135,19 @@ impl Recovery {
             };
             return format!(
                 "Fusion {from} 方案含 {}，尚未执行，请求 {to} 重新编排",
-                self.blocked
+                self.from_model
             );
         }
         if let Some(target) = &self.upgrade {
+            if self.draft.is_some() {
+                return format!(
+                    "Fusion 正在按 GitHub 预设方案复审 {} 的回答",
+                    self.from_model
+                );
+            }
             return format!(
                 "Fusion 主模型 {} 不可用，启用 GitHub 预设升级 · {}",
-                self.blocked,
+                self.from_model,
                 target["modelId"].as_str().unwrap_or_default()
             );
         }
@@ -149,7 +158,7 @@ impl Recovery {
         };
         format!(
             "Fusion {stage} {} 不可用，正在请求 GitHub 重新编排",
-            self.blocked
+            self.from_model
         )
     }
 }
@@ -326,7 +335,7 @@ impl SessionRoute {
                     // A denied primary can still appear as previous_turn.
                     self.resume
                         .as_ref()
-                        .is_some_and(|r| r.draft.is_none() && r.blocked == id)
+                        .is_some_and(|r| r.draft.is_none() && r.from_model == id)
                         && o.get("reasoning_effort").is_none_or(|e| {
                             matches!(
                                 e.as_str(),
@@ -511,6 +520,19 @@ impl SessionRoute {
     }
     pub fn recovery(&self, original: &str) -> Option<Recovery> {
         let s = self.state.borrow();
+        #[cfg(test)]
+        if let Some(limit) = Self::review_canary()
+            && !(limit == 4
+                && self.is_upgrade()
+                && s.repair_ack
+                && s.review.is_some()
+                && s.seen.len() == 2
+                && s.unavailable
+                    .as_ref()
+                    .is_some_and(|m| m.starts_with("claude-")))
+        {
+            return None;
+        }
         if self.strict {
             if !s.routed || s.final_model.is_some() || digest(original) != self.prompt {
                 return None;
@@ -583,7 +605,7 @@ impl SessionRoute {
             original: original.to_owned(),
             review: draft.as_ref().and(s.review.clone()),
             draft,
-            blocked: blocked.to_owned(),
+            from_model: blocked.to_owned(),
             upgrade,
             alternate: None,
         })
@@ -605,6 +627,8 @@ impl SessionRoute {
     /// Compaction belongs to the session, never a Fusion role. Keep the
     /// Runtime's own summary prompt, model and effort. No tool calls.
     pub(crate) fn summary(&self, raw: &Value) -> Result<Profile> {
+        #[cfg(test)]
+        ensure!(Self::review_canary().is_none(), "复审验证不允许提交摘要");
         let state = self.state.borrow();
         ensure!(
             state.stopped.is_none()
@@ -653,6 +677,10 @@ impl SessionRoute {
         })
         .await
         .context("未收到匹配的 Fusion 阶段，已停止")??;
+        #[cfg(test)]
+        if Self::review_canary().is_some() {
+            self.check_review_canary(&role, model, raw)?;
+        }
         #[cfg(test)]
         if std::env::var("C3_NATIVE_TEST").as_deref() == Ok("fusion-live-astra-once") {
             ensure!(

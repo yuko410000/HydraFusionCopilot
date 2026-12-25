@@ -1,6 +1,6 @@
 # 原生 Fusion 与 ChatGPT 订阅验证
 
-**“仅 GPT”和 Fusion High 都已完成真实订阅验证。** 仅 GPT 测试先拒绝含 Claude 的方案，随后由 Max 选择 Astra 单独回答。普通 High 曾经由 Sol 起草、Luna 审查、重排后的 Sol 交付。这两次验证中，路由与阶段分配都来自 GitHub，模型调用都使用本项目的 ChatGPT 订阅授权。
+**个人账号的 Fusion High 已完成真实双 GPT 复审与接续交付。** GitHub 为 Luna 的首答预留了 Sol 起草、Luna 审查的 Cascade。用 `/escalate` 启动后，因条件修复需要 Claude，宿主请求重新编排，GitHub 选择 Sol 携带初稿和公开审查意见完成回答。原 Cascade 未完成，新 Single 完成。模型调用全部使用本项目的 ChatGPT 订阅授权。严格档也曾由 Max 选择 Astra 单独回答。
 
 本地分支 `experiment/fusion-probe` 使用 Copilot SDK 2.0.16、Runtime 1.0.129 和项目的 ChatGPT 订阅适配器。只有使用 `fusion-preview` 构建的 CLI 和 VS Code Agent Host 提供实验入口。默认构建保持原状。
 
@@ -65,6 +65,39 @@ Runtime 确认完成，最终回答 2,005 个字符。程序核对了返回文�
 
 使用真实 GitHub 路由和模拟模型时，模拟 Luna 仅首次调用不可用，原生 Single 升级成 Sol 起草、Luna 审查的 Cascade。模拟审查通过和拒绝的两条路径均完成了同会话追问。拒绝路径在实际需要 Claude 修复时请求了新的 Sol 方案。另一次将 Luna 完全移出目录，未启用仍需 Luna 审查的升级方案，重排得到 Sol 单模型。也观察过 Max 首选和重排均给出 Opus，整轮失败且没有提交订阅推理。
 
+### 在单模型回答后请求原生多模型复审
+
+在本地预览中，选择 **ChatGPT · Fusion High** 后照常提问。若回答旁出现 `/escalate` 提示，可在同一会话单独发送 `/escalate`。这会使用 ChatGPT 订阅额度。也可以直接追问，不启动复审。用 `/usage` 核对上次实际执行的阶段。
+
+只有 Single 已经成功完成，且 GitHub 为本轮预留了具有不同起草和审查模型的可执行多模型方案时，宿主才显示提示。High 和 Max 允许方案列出条件修复角色，在确实调用它时再检查可用性。严格档仍要核对整个方案。SDK 没有提供预设工作流时，命令本身不会发起路由或推理。
+
+预留方案在本机会话内只用一次。启动复审前核对会话、上一轮标识、问题和回答摘要。改模型、压缩、另发问题或断开会话后不再使用旧方案。调用 SDK 的 `session.escalate` 后，核对派发回执、来源、目标角色和新 Fusion ID。还会在首个复审请求内核对原题及上一条完整回答。宿主不会为启动复审谎报主模型不可用，也不重复提交用户问题。
+
+2026 年 12 月 26 日，个人账号的独立测试在空目录询问 JavaScript `Array.map()` 的返回值。首次路由一次，GitHub 为 Luna 的 Single 回答预留了 Sol 和 Luna 的 Cascade。复审通过预设工作流启动，没有第二次路由。实测用了三次 ChatGPT 订阅推理，均未命中缓存，无工具调用。
+
+| 阶段 | 实际模型 | 输入令牌 | 输出令牌 | 耗时 |
+| --- | --- | ---: | ---: | ---: |
+| 首次回答 | gpt-6-luna | 3,778 | 33 | 1.99 秒 |
+| 复审起草 | gpt-6.2-sol | 3,957 | 50 | 2.39 秒 |
+| 独立审查 | gpt-6-luna | 6,213 | 1,572 | 29.71 秒 |
+
+Luna 给出拒绝结论，Runtime 要求 Claude Opus 5.5 修复。本机拒绝 Claude，测试按授权上限结束。**这次复审未完成**，首答仍是已完成的上一轮。使用真实路由和模拟推理的独立测试中，审查通过可直接结束。模拟拒绝时，宿主将审查意见附在接续请求里，由 GitHub 重新选择 Sol 完成回答。两种模拟测试都验证了重复发送命令不会再次执行旧方案，并且可以继续在原会话追问。
+
+### 完整复审与接续验证
+
+在一个全新的临时会话用相同问题验证完整交付。与上面的三次测试分开计数。这次仅在实际收到 Claude 不可用的阶段失败、确认原生重排选出单个可用 GPT、且模型输入中包含原题、初稿、接续通知和对应的审查意见时，才允许第四次推理。
+
+| 阶段 | 实际模型 | 输入令牌 | 输出令牌 | 读取缓存 | 耗时 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Single 首答 | gpt-6-luna | 3,773 | 30 | 0 | 1.93 秒 |
+| 原生升级，Cascade 起草 | gpt-6.2-sol | 3,949 | 37 | 0 | 2.32 秒 |
+| Cascade 审查，拒绝 | gpt-6-luna | 7,462 | 1,056 | 0 | 21.74 秒 |
+| 新 Single 交付 | gpt-6.2-sol | 4,349 | 35 | 3,946 | 2.45 秒 |
+
+首答和重排各请求一次 GitHub 路由，升级本身没有新增路由。四次 ChatGPT 订阅推理合计输入 19,533、输出 1,158 个令牌。末次命中 90.7%，全部输入合计命中 20.2%。测试总耗时 46.91 秒，含启动和会话清理。未执行工具，未转发 Claude、GitHub 或 Google 模型推理。服务端确认新方案成功，宿主核对回答已交付、正文包含数组概念、会话连续且只有两条可见问答。末次回答 164 个字符，未对正文另做语义评分。
+
+本次还核对了三个订阅模型都声明支持 `support_verbosity`。原生首答、起草和审查都请求了 `text.verbosity=low`，宿主使用 Codex 的 `TextControls` 保留这一字段。实际思考等级仍取自 Copilot。两次独立测试的审查用时不同，无法据此归因于输出详略设置。
+
 ## 普通 High 的真实完成记录
 
 2026 年 12 月 25 日，在空仓库运行合成的 `clamp` 重构题。禁用工具，未发送项目文件。两次路由均收到 GitHub HTTP 200 和原生 `session.fusion_resolved` 的 `routeSource=capi_plan`。第二次使用新的 Fusion ID。所有推理均走 ChatGPT 订阅。
@@ -86,9 +119,9 @@ Runtime 确认完成，最终回答 2,005 个字符。程序核对了返回文�
 
 后续使用同一道合成题、真实 GitHub 路由和模拟推理做了对比。原版重排时下一位模型能看到初稿，却看不到审查指出的反向边界缺陷。现在仅在原生 Judge 阶段成功完成、明确拒绝初稿并确认修复型号不可用后，宿主将正式审查结果中的 `rationale` 作为 SDK 上下文附件附在接续请求中。它是待核实的审查意见，不能授权工具操作。宿主将接续消息标为代理发起，不把意见拼入路由问题。
 
-发送订阅推理前会检查原题、初稿、接续请求和本次审查附件的标识与正文。缺少已附带的内容就停止。审查结果中没有可解析的意见、正文为空或超过 16 KiB 时，只要求接续模型重新核对原题和初稿。只有确认带上了意见才在用量中显示“已带审查意见”。宿主的可见历史不添加这份附件，Copilot 可在当前原生会话内保留它。
+发送订阅推理前会检查原题、初稿和接续请求。Runtime 会将上下文附件中的代码字符转义，宿主还原一层 XML 编码后按 JSON 核对本次附件标识、审查模型和正文。缺少已附带的内容就停止。审查结果中没有可解析的意见、正文为空或超过 16 KiB 时，普通预览只要求接续模型重新核对原题和初稿。只有确认带上了意见才在用量中显示“已带审查意见”。宿主的可见历史不添加这份附件，Copilot 可在当前原生会话内保留它。
 
-模拟回归核对了实际推理输入内的审查标记恰好出现一次，重排没有重复执行初稿的工具。以上交接改动没有重跑前表中的付费测试。
+模拟回归核对了实际推理输入内的审查标记恰好出现一次，重排没有重复执行初稿的工具。交接改动在上面的四次真实推理测试中另行验证，未重跑早期的 `clamp` 付费测试。
 
 ## 对照实验，未启用接续时的表现
 
@@ -221,6 +254,9 @@ cargo run --locked --features fusion-probe --example fusion_probe -- --stages re
 
 ```powershell
 $env:C3_NATIVE_TEST = 'fusion-fixture'
+foreach ($case in @('review','review_fix','review_host')) {
+    cargo test --locked --offline --features fusion-preview --lib "engine::native_test::fusion_test::native_fusion_$case" -- --ignored --exact --nocapture
+}
 cargo test --locked --offline --features fusion-preview --lib native_fusion_automatic -- --ignored --nocapture
 cargo test --locked --offline --features fusion-preview --lib native_fusion_compact -- --ignored --nocapture
 cargo test --locked --offline --features fusion-preview --lib native_fusion_limited -- --ignored --nocapture
@@ -228,6 +264,8 @@ Remove-Item Env:C3_NATIVE_TEST
 ```
 
 **真实用量**　独立探针中，`--stages chatgpt` 或 `--stages review-chatgpt` 会消耗 ChatGPT 套餐或积分。前者要求完整方案符合目录，后者只接受原生 High 的指定两阶段，允许方案列出不执行的 Claude 备用项。后者要求 `--tier high --max-calls 2`，每个阶段最多一次，审查不通过时以失败结束。`--one-turn` 是独立的 GitHub 推理测试，可能消耗 Copilot 额度。集成测试中的 `native_fusion_live` 需要独立显式启用，最多提交三次订阅推理。`native_fusion_astra_once` 使用独立开关，只允许一次经过核对的 Astra 单模型订阅回答。测试上限不适用于日常会话。
+
+原生升级的真实测试 `native_fusion_review_live` 单独限制在三次或四次订阅请求以内，必须显式选择相应测试方式。四次验证中只有确认第三步的拒绝、条件修复不可用、GitHub 重排和完整审查交接，才允许最后一次单模型推理。
 
 ## 参考
 

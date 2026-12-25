@@ -71,6 +71,42 @@ fn preserves_prefix_across_window_and_detects_real_changes() -> Result<()> {
 }
 
 #[test]
+fn native_verbosity_requires_a_confirmed_subscription_capability() -> Result<()> {
+    let list = copilot_codex_cli::catalog::catalog(&json!({"models":[
+        {"slug":"gpt-6.3-astra","visibility":"list","support_verbosity":true}
+    ]}))?;
+    let profile = list[0].profile("auto", "auto")?;
+    let no_flag = models()?[0].profile("auto", "auto")?;
+    let mut input = raw();
+    let mut previous = None;
+    for setting in ["low", "medium", "high"] {
+        input["text"] =
+            json!({"verbosity":setting,"format":{"name":"do-not-forward"},"unknown":"private"});
+        let clean = normalize(input.clone(), &profile, "local")?;
+        assert_eq!(clean["text"], json!({"verbosity":setting}));
+        let current = Prefix::new(&clean);
+        if let Some(prev) = previous {
+            assert!(!current.explain(Some(&prev)).contains("前缀一致"));
+        }
+        previous = Some(current);
+        assert!(
+            normalize(input.clone(), &no_flag, "local")?
+                .get("text")
+                .is_none()
+        );
+    }
+    for setting in [json!("auto"), json!({"hidden":true}), Value::Null] {
+        input["text"] = json!({"verbosity":setting});
+        assert!(
+            normalize(input.clone(), &profile, "local")?
+                .get("text")
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn allowed_subscription_payload_only() -> Result<()> {
     let p = models()?[0].profile("max", "auto")?;
     let mut body = raw();

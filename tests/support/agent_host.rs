@@ -99,11 +99,21 @@ async fn complete(ws: &mut Peer, chat: &str, approve: Option<bool>) -> Result<Ve
 }
 
 #[cfg(feature = "fusion-preview")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FusionCase {
+    High,
+    Strict,
+    Review,
+}
+
+#[cfg(feature = "fusion-preview")]
 pub(crate) async fn fusion_round_trip(
     service: Arc<Services>,
     task: &str,
-    strict: bool,
+    case: FusionCase,
 ) -> Result<()> {
+    let strict = case == FusionCase::Strict;
+    let review = case == FusionCase::Review;
     let host = Host::new(
         service,
         copilot_codex_cli::agent::Integration {
@@ -156,7 +166,12 @@ pub(crate) async fn fusion_round_trip(
             .context("missing chat")?;
         let c = call(&mut ws, "subscribe", json!({"channel":chat})).await?;
         let _: ChatState = serde_json::from_value(c["snapshot"]["state"].clone())?;
-        for (seq, prompt) in [task, "/usage"].iter().enumerate() {
+        let prompts = if review {
+            vec![task, "/usage", "/escalate", "/usage"]
+        } else {
+            vec![task, "/usage"]
+        };
+        for (seq, prompt) in prompts.iter().enumerate() {
             send(
                 &mut ws,
                 json!({"jsonrpc":"2.0","method":"dispatchAction","params":{
@@ -186,7 +201,14 @@ pub(crate) async fn fusion_round_trip(
                 .iter()
                 .filter_map(|a| a["usage"]["_meta"]["copilotCodex"]["fusionStage"].as_str())
                 .collect::<Vec<_>>();
-            let expected: &[&str] = if strict {
+            let expected: &[&str] = if review && seq < 2 {
+                &["Fusion · 生成 · gpt-6-luna"]
+            } else if review {
+                &[
+                    "Fusion 升级 · 起草 · gpt-6.2-sol",
+                    "Fusion 升级 · 审查 · gpt-6-luna",
+                ]
+            } else if strict {
                 &["Fusion 仅 GPT · Max · 生成 · gpt-6.3-astra"]
             } else {
                 &[
@@ -195,7 +217,19 @@ pub(crate) async fn fusion_round_trip(
                     "Fusion 重排 · 生成 · gpt-6.2-sol · 已带审查意见",
                 ]
             };
-            if seq == 0 {
+            if review && seq == 0 {
+                assert_eq!(stages, expected);
+                assert!(text.contains("/escalate") && text.ends_with("FIRST_RESPONSE"));
+            } else if review && seq == 2 {
+                assert_eq!(stages, expected);
+                assert!(
+                    text.contains("预设升级")
+                        && text.contains("cascade")
+                        && !text.contains("/escalate")
+                );
+                assert_eq!(text.matches("REVIEWED_RESPONSE").count(), 1);
+                assert!(!text.contains("REVIEW_ONLY"));
+            } else if seq == 0 {
                 assert_eq!(stages, expected);
                 assert_eq!(text.matches("sample_clamp_v2").count(), 1);
                 if strict {
@@ -208,7 +242,14 @@ pub(crate) async fn fusion_round_trip(
                 assert!(stages.is_empty() && expected.iter().all(|s| text.contains(s)));
             }
         }
-        start(&mut ws, chat, 3, 272000, "Now continue normally.").await?;
+        start(
+            &mut ws,
+            chat,
+            if review { 5 } else { 3 },
+            272000,
+            "Now continue normally.",
+        )
+        .await?;
         let next = complete(&mut ws, chat, None).await?;
         assert_eq!(
             next.last().context("missing ordinary turn")?["type"],

@@ -34,6 +34,8 @@ pub struct Conversation {
     permissions: Arc<crate::permission::Measured>,
     native: Option<(String, Session)>,
     lease: Option<crate::adapter::Lease>,
+    #[cfg(feature = "fusion-preview")]
+    review_offer: Option<crate::fusion::ReviewOffer>,
     #[cfg(all(test, feature = "fusion-preview"))]
     pub(crate) deny_once: Option<String>,
     branch: Branch,
@@ -74,6 +76,8 @@ impl Conversation {
             permissions,
             native: None,
             lease: None,
+            #[cfg(feature = "fusion-preview")]
+            review_offer: None,
             #[cfg(all(test, feature = "fusion-preview"))]
             deny_once: None,
             branch: Branch {
@@ -91,12 +95,20 @@ impl Conversation {
         self.services.select(&mut next, provider, p)?;
         next.save(&self.services.root)?;
         self.record = next;
+        #[cfg(feature = "fusion-preview")]
+        {
+            self.review_offer = None;
+        }
         Ok(())
     }
     pub fn selected(&self) -> Result<(Source, Profile)> {
         self.services.selected(&self.record)
     }
     pub async fn close(&mut self) {
+        #[cfg(feature = "fusion-preview")]
+        {
+            self.review_offer = None;
+        }
         if let Some((_, s)) = self.native.take() {
             let _ = s.disconnect().await;
         }
@@ -163,6 +175,34 @@ impl Conversation {
                 "当前模型没有可压缩的原生会话，请先在本模型完成一轮对话"
             );
         }
+        #[cfg(feature = "fusion-preview")]
+        let dispatch = if visible.split_whitespace().next() == Some("/escalate") {
+            ensure!(fusion, "请在原 Fusion 会话中使用 /escalate，未发起推理");
+            ensure!(
+                visible.trim() == "/escalate",
+                "/escalate 只复审上一条回答，不接受参数"
+            );
+            let session = self
+                .native
+                .as_ref()
+                .context("当前会话没有可用的 Fusion 多模型复审方案")?;
+            let review = self
+                .review_offer
+                .take()
+                .context("上一轮未提供可用的 Fusion 多模型复审方案，未发起推理")?
+                .redeem(session.1.id().as_str(), &self.record.history)?;
+            let _ = events.send(Event::Activity(review.activity()));
+            Some(review)
+        } else {
+            self.review_offer = None;
+            None
+        };
+        // Escalate dispatches the existing task. The slash command is
+        // local and is never sent as the task or as a second SDK turn.
+        #[cfg(feature = "fusion-preview")]
+        let review_prompt = dispatch.as_ref().map(|r| r.notice.clone());
+        #[cfg(feature = "fusion-preview")]
+        let prompt = review_prompt.as_deref().unwrap_or(prompt);
         let mut turn = Turn::default();
         let mut result = tokio::select! {
             biased;
@@ -172,7 +212,7 @@ impl Conversation {
                     self.services.router().context("请登录 ChatGPT")?.available()?;
                 }
                 let first=self.native_turn((source,&p),prompt,attachments,&events,&mut turn,
-                    #[cfg(feature="fusion-preview")] None).await;
+                    #[cfg(feature="fusion-preview")] dispatch).await;
                 #[cfg(feature="fusion-preview")]
                 let mut first=first;
                 #[cfg(feature="fusion-preview")]
@@ -194,6 +234,17 @@ impl Conversation {
             }=>result
         };
         let mut incomplete = false;
+        #[cfg(feature = "fusion-preview")]
+        let review_offer = result
+            .as_ref()
+            .ok()
+            .filter(|_| review_prompt.is_none())
+            .and_then(|session| {
+                self.lease
+                    .as_ref()?
+                    .fusion()?
+                    .review_offer(session, &turn_id, &turn.answer)
+            });
         #[cfg(feature = "fusion-preview")]
         let successor = self
             .lease
@@ -331,6 +382,10 @@ impl Conversation {
         if fusion && !compact {
             if let Some((_, caption)) = successor {
                 let _ = events.send(Event::Text(caption));
+            }
+            if let Some(offer) = review_offer {
+                let _ = events.send(Event::Text(offer.hint()));
+                self.review_offer = Some(offer);
             }
             let _ = events.send(Event::Text(turn.answer.clone()));
         }

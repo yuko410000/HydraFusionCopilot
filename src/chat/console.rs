@@ -148,7 +148,23 @@ impl Chat {
         let models = &services.catalog(source).await?.models;
         let m = find(models, &s.model)?;
         match command {
-            "/help" | "/?" => eprintln!("{HELP}"),
+            "/help" | "/?" => {
+                eprintln!("{HELP}");
+                #[cfg(feature = "fusion-preview")]
+                if source == Source::ChatGpt && crate::fusion::tier(&s.model).is_some() {
+                    eprintln!(
+                        "  /escalate            使用 GitHub 为上一条回答预留的多模型复审方案，会使用订阅额度"
+                    );
+                }
+            }
+            #[cfg(feature = "fusion-preview")]
+            "/escalate" if source == Source::ChatGpt && crate::fusion::tier(&s.model).is_some() => {
+                ensure!(
+                    arg.is_empty() && self.attachments.is_empty(),
+                    "/escalate 不接受参数或附件"
+                );
+                self.send("/escalate").await?;
+            }
             "/provider" => self.provider(arg).await?,
             "/login" => {
                 let provider = if arg.is_empty() {

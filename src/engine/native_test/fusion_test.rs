@@ -2,6 +2,7 @@
 //! inference backend. The live canary requires a distinct, explicit opt-in.
 use super::*;
 use crate::events::Event;
+use crate::support::agent_host::{FusionCase, fusion_round_trip};
 use serde_json::json;
 
 const TASK: &str = "Refactor the clamp helper across math.js, renderer.js and controls.js. Keep the API stable, handle reversed bounds and NaN, add regression tests and review the change for edge cases. Existing code: function clamp(x,lo,hi){return Math.max(hi,Math.min(lo,x))}";
@@ -13,6 +14,7 @@ fn fixtures() -> Result<Vec<crate::catalog::Model>> {
     for id in ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.3-astra"] {
         let mut m = super::models()?.remove(0);
         m.slug = id.into();
+        m.supports_verbosity = true;
         models.push(m);
     }
     crate::fusion::advertise(
@@ -215,11 +217,7 @@ async fn native_fusion_host() -> Result<()> {
         fake.clone(),
         4,
     ));
-    crate::support::checked(
-        &svc,
-        crate::support::agent_host::fusion_round_trip(svc.clone(), TASK, false),
-    )
-    .await?;
+    crate::support::checked(&svc, fusion_round_trip(svc.clone(), TASK, FusionCase::High)).await?;
     let log = fake.log.lock();
     ensure!(log.len() == 4 && log[3]["model"] == "gpt-6.3-astra");
     ensure!(log[2]["input"].to_string().matches("REVIEW_ONLY").count() == 1);
@@ -359,6 +357,314 @@ const MAP: &str =
     "What does the JavaScript Array.map() method return? Answer in a single sentence.";
 const ILLUSTRATION: &str = "做一个 HTML，用内联 SVG 绘制一只小企鹅骑独轮车的 2D 动画。脚要踩踏板，车轮要转动，身体要保持平衡。网页可以直接打开，不用外部资源。";
 const ANSWER: &str = "It returns a new array of the callback results.";
+
+#[tokio::test]
+#[ignore = "read only the authorized subscription model catalog, no inference"]
+async fn native_fusion_catalog() -> Result<()> {
+    if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("fusion-catalog-only") {
+        return Ok(());
+    }
+    let home =
+        PathBuf::from(std::env::var_os("C3_HOME").context("isolated authorization required")?);
+    ensure!(home.is_absolute());
+    let account = Auth::new(&home, "default", crate::auth::client()?)?;
+    let models = crate::plan::Plan::new(account, crate::auth::client()?)?
+        .models()
+        .await?;
+    for id in ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"] {
+        if let Some(model) = models.iter().find(|m| m.slug == id) {
+            eprintln!(
+                "{id} support_verbosity={} summary={}",
+                model.supports_verbosity, model.supports_summary
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "AHP native escalation after a completed Single, simulated replies"]
+async fn native_fusion_review_host() -> Result<()> {
+    if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("fusion-fixture") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let fake = Arc::new(Fake::default());
+    fake.next([
+        Answer::Text("FIRST_RESPONSE"),
+        Answer::Text("REVIEWED_RESPONSE"),
+        Answer::Text(r#"{"score":5,"rationale":"REVIEW_ONLY"}"#),
+        Answer::Text("REGULAR_OK"),
+    ]);
+    let svc = Arc::new(Services::offline(
+        state.path(),
+        dir.path(),
+        pool_fixture()?,
+        fake.clone(),
+        4,
+    ));
+    crate::support::checked(
+        &svc,
+        fusion_round_trip(svc.clone(), MAP, FusionCase::Review),
+    )
+    .await?;
+    let log = fake.log.lock();
+    ensure!(
+        log.len() == 4
+            && log[0]["model"] == "gpt-6-luna"
+            && log[1]["model"] == "gpt-6.2-sol"
+            && log[2]["model"] == "gpt-6-luna"
+            && log[3]["model"] == "gpt-6.3-astra"
+    );
+    ensure!(log[..3].iter().all(|r| r["text"]["verbosity"] == "low"));
+    let next = log[3]["input"].to_string();
+    ensure!(
+        next.contains("FIRST_RESPONSE")
+            && next.contains("REVIEWED_RESPONSE")
+            && !next.contains("REVIEW_ONLY")
+    );
+    Ok(())
+}
+
+async fn manual_review(reject: bool, live: bool) -> Result<()> {
+    let mode = std::env::var("C3_NATIVE_TEST").unwrap_or_default();
+    let repair = matches!(
+        mode.as_str(),
+        "fusion-review-four" | "fusion-review-repair-dry"
+    );
+    let cap = if repair { 4 } else { 3 };
+    if (live && !matches!(mode.as_str(), "fusion-review-three" | "fusion-review-four"))
+        || (!live
+            && !matches!(
+                mode.as_str(),
+                "fusion-fixture" | "fusion-review-dry" | "fusion-review-repair-dry"
+            ))
+    {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let fake = Arc::new(Fake::default());
+    let initial = "The result is an array.";
+    fake.next([
+        Answer::Text(initial),
+        Answer::Text(if reject {
+            "It changes the input array."
+        } else {
+            ANSWER
+        }),
+        Answer::Text(if reject {
+            r#"{"score":1,"rationale":"Return a new array. REVIEW-021.\nCheck \"a.map(x => x)\" and a.length > 0 && b < 2. Literal &gt;."}"#
+        } else {
+            r#"{"score":5,"rationale":"Verified."}"#
+        }),
+    ]);
+    if reject {
+        fake.next([Answer::Text(ANSWER)]);
+    }
+    let svc = Arc::new(if live {
+        let home =
+            PathBuf::from(std::env::var_os("C3_HOME").context("isolated authorization required")?);
+        ensure!(home.is_absolute() && !reject);
+        let auth = Auth::new(&home, "default", crate::auth::client()?)?;
+        Services::new(state.path(), dir.path(), Some(auth), cap)
+    } else {
+        Services::offline(
+            state.path(),
+            dir.path(),
+            pool_fixture()?,
+            fake.clone(),
+            if mode == "fusion-fixture" { 6 } else { cap },
+        )
+    });
+    let run = async {
+        let p = svc
+            .catalog(Source::ChatGpt)
+            .await?
+            .choose(Some("@fusion-high"), None, None)?;
+        let controls = Controls {
+            interactive: false,
+            permissions: Arc::new(Terminal::new(dir.path().canonicalize()?, false)),
+            input: None,
+            integration: Integration {
+                available_tools: Some(vec![]),
+                ..Default::default()
+            },
+        };
+        let mut c =
+            Conversation::open(svc.clone(), svc.new_record(Source::ChatGpt, &p)?, controls)?;
+        let mut prior = None;
+        for (n, q) in [MAP, "/escalate"].into_iter().enumerate() {
+            let (tx, mut rx) = events::channel();
+            let res = tokio::time::timeout(
+                Duration::from_secs(70),
+                c.send(q, vec![], tx, CancellationToken::new()),
+            )
+            .await?;
+            let (mut routed, mut usages) = (0usize, 0usize);
+            let mut shown = String::new();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Event::Activity(s) if s.contains("Fusion") => {
+                        routed += usize::from(s.contains("请求 GitHub Fusion 分配模型"));
+                        eprintln!("{s}");
+                    }
+                    Event::Usage { report, .. } => {
+                        usages += 1;
+                        if live {
+                            eprintln!("{report}");
+                        }
+                    }
+                    Event::Text(t) => shown.push_str(&t),
+                    Event::ToolStart { .. } | Event::ToolInput { .. } => {
+                        anyhow::bail!("unexpected tool")
+                    }
+                    _ => (),
+                }
+            }
+            eprintln!(
+                "manual turn={n} routes={routed} calls={usages} offer={}",
+                shown.contains("/escalate")
+            );
+            let turn = res?;
+            ensure!(turn.submitted == usages && turn.reports.len() == usages);
+            if live {
+                let output = turn.answer.to_lowercase();
+                let array = output.contains("array") || output.contains("数组");
+                eprintln!(
+                    "live review turn={n} answer chars={} array={array} usage={:?}",
+                    output.chars().count(),
+                    svc.router().unwrap().counts()
+                );
+                ensure!(array && shown.ends_with(&turn.answer));
+                if n == 0 {
+                    ensure!(routed == 1 && usages == 1 && shown.contains("/escalate"));
+                    prior = c.record.history.native_session.clone();
+                } else {
+                    let accepted = routed == 0
+                        && usages == 2
+                        && shown.contains("cascade")
+                        && shown.contains("预设升级");
+                    let repaired = repair
+                        && routed == 1
+                        && usages == 3
+                        && shown.contains("single")
+                        && shown.contains("重新编排")
+                        && turn
+                            .reports
+                            .last()
+                            .and_then(|report| report.fusion_stage.as_deref())
+                            .is_some_and(|s| s.contains("已带审查意见"));
+                    eprintln!(
+                        "native cascade completed={accepted} verified replan completed={repaired}"
+                    );
+                    ensure!(
+                        prior.is_some()
+                            && c.record.history.native_session == prior
+                            && (accepted || repaired)
+                            && c.record.history.visible.len() == 2
+                            && svc.router().unwrap().counts() == (1 + usages, Some(cap))
+                    );
+                }
+                continue;
+            }
+            let log = fake.log.lock();
+            if n == 0 {
+                ensure!(
+                    routed == 1
+                        && usages == 1
+                        && log[0]["model"] == "gpt-6-luna"
+                        && turn.answer == initial
+                );
+                ensure!(shown.contains("/escalate"), "no genuine multi-model offer");
+                prior = c.record.history.native_session.clone();
+            } else {
+                ensure!(prior.is_some() && c.record.history.native_session == prior);
+                ensure!(routed == usize::from(reject) && usages == 2 + usize::from(reject));
+                ensure!(log[1]["model"] == "gpt-6.2-sol" && log[2]["model"] == "gpt-6-luna");
+                let request = log[1]["input"].to_string();
+                ensure!(
+                    request.contains(MAP)
+                        && request.contains(initial)
+                        && !request.contains("/escalate")
+                );
+                ensure!(log[1]["prompt_cache_key"] != log[2]["prompt_cache_key"]);
+                if reject {
+                    ensure!(log[3]["input"].to_string().contains("REVIEW-021"));
+                }
+                ensure!(
+                    turn.answer == ANSWER
+                        && shown.matches(ANSWER).count() == 1
+                        && !shown.contains("REVIEW-021")
+                );
+                ensure!(
+                    c.record.history.visible.len() == 2
+                        && c.record.history.visible[1].prompt == "/escalate"
+                );
+                ensure!(
+                    !shown.contains("/escalate"),
+                    "a completed review must not prompt another review"
+                );
+            }
+        }
+        if mode == "fusion-fixture" {
+            let before = svc.router().unwrap().counts().0;
+            let replay = c
+                .send(
+                    "/escalate",
+                    vec![],
+                    events::channel().0,
+                    CancellationToken::new(),
+                )
+                .await;
+            ensure!(
+                replay.is_err()
+                    && svc.router().unwrap().counts().0 == before
+                    && c.record.history.native_session == prior
+            );
+            fake.next([
+                Answer::Text("FOLLOW_UP_OK"),
+                Answer::Text(r#"{"score":5,"rationale":"Verified."}"#),
+            ]);
+            let follow = c
+                .send(
+                    "What about an empty input? Answer in one sentence.",
+                    vec![],
+                    events::channel().0,
+                    CancellationToken::new(),
+                )
+                .await?;
+            let log = fake.log.lock();
+            ensure!(
+                c.record.history.native_session == prior
+                    && follow.answer == "FOLLOW_UP_OK"
+                    && log[before]["input"].to_string().contains(ANSWER)
+            );
+        }
+        c.close().await;
+        Ok(())
+    };
+    crate::support::checked(&svc, run).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "signed-in native escalation after a successful Single, simulated replies"]
+async fn native_fusion_review() -> Result<()> {
+    manual_review(false, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "signed-in escalation after Single and conditional repair, simulated replies"]
+async fn native_fusion_review_fix() -> Result<()> {
+    manual_review(true, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires explicit authorization for three requests or four with verified judge handoff"]
+async fn native_fusion_review_live() -> Result<()> {
+    manual_review(false, true).await
+}
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Case {
@@ -770,7 +1076,7 @@ async fn native_fusion_hybrid() -> Result<()> {
     ));
     crate::support::checked(
         &svc,
-        crate::support::agent_host::fusion_round_trip(svc.clone(), TASK, true),
+        fusion_round_trip(svc.clone(), TASK, FusionCase::Strict),
     )
     .await?;
     let log = fake.log.lock();

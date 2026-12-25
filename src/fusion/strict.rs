@@ -262,7 +262,7 @@ impl SessionRoute {
             draft: None,
             review: None,
             prior: s.id.iter().cloned().collect(),
-            blocked: s.policy_denial.clone()?,
+            from_model: s.policy_denial.clone()?,
             upgrade: None,
             alternate: Some(super::RejectedPlan {
                 turn: self.provisional.clone()?,

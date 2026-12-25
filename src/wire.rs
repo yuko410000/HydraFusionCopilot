@@ -34,7 +34,8 @@ impl Prefix {
             settings: hash(&json!([
                 req["reasoning"],
                 req["tool_choice"],
-                req["parallel_tool_calls"]
+                req["parallel_tool_calls"],
+                req["text"]
             ])),
             items: req["input"]
                 .as_array()
@@ -225,6 +226,23 @@ pub fn normalize(mut raw: Value, profile: &Profile, key: &str) -> Result<Value> 
         "prompt_cache_key":key,"include":["reasoning.encrypted_content"],"input":input});
     if raw["instructions"].is_string() {
         body["instructions"] = raw["instructions"].take();
+    }
+    // As in Codex's ModelClient, respect the signed-in model's capability.
+    // Rebuild the supported field only. Never forward arbitrary text controls.
+    if profile.supports_verbosity {
+        use codex_api::OpenAiVerbosity;
+        let verbosity = match raw["text"]["verbosity"].as_str() {
+            Some("low") => Some(OpenAiVerbosity::Low),
+            Some("medium") => Some(OpenAiVerbosity::Medium),
+            Some("high") => Some(OpenAiVerbosity::High),
+            _ => None,
+        };
+        if verbosity.is_some() {
+            body["text"] = serde_json::to_value(codex_api::TextControls {
+                verbosity,
+                format: None,
+            })?;
+        }
     }
     if let Some(effort) = &profile.effort {
         body["reasoning"] = json!({"effort":effort});

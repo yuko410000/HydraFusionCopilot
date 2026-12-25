@@ -85,4 +85,6 @@ cargo test --locked
 
 本地实验分支提供 [Fusion 订阅预览和验证记录](docs/FUSION-PROBE.md)。启用 `fusion-preview` 构建后，CLI 和 VS Code 模型菜单会按账号能力提供 Fusion High 或 Max。试用默认优先选择 High，保留原生多模型协作的机会。High 可用时还提供 **Fusion · 仅 GPT（严格）**，检查整份原生方案，包括备用和条件修复型号。若方案超出订阅名单且尚未执行，可在另一个已开放档位重排一次。追问优先沿用 SDK 当前档位，长会话支持原生自动压缩和 `/compact`。选择这些实验档位时，GitHub 会收到用于编排的问题和相关历史问题，实际推理只允许当前 ChatGPT 订阅中匹配的 GPT。遇到无法执行的方案，任务可能失败。默认构建和已发布的 V0.0.1 不启用该功能。
 
+在 Fusion 单模型回答后，若 GitHub 预留了可执行的多模型方案，可以在原会话输入 `/escalate` 发起复审。收到提示后也可直接追问。只有主动复审才会为该升级额外使用订阅额度。条件修复不可用时，High 或 Max 可以在原会话请 GitHub 重新编排，并通过 SDK 附件将已核对的公开审查意见交给接续模型。`/usage` 显示实际执行的阶段、模型和缓存用量。
+
 [设计与数据流](docs/Copilot-Codex-Cli-V0.0.1.md) · [兼容范围和排错](docs/COMPATIBILITY.md) · [上游版本与升级](docs/UPSTREAM.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [MIT 许可](LICENSE)

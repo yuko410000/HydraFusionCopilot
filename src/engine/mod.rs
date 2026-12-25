@@ -419,6 +419,7 @@ async fn native_catalog(client: &Client) -> Result<Catalog> {
             max_output,
             efforts: m.supported_reasoning_efforts.unwrap_or_default(),
             supports_summary: false,
+            supports_verbosity: false,
             tools: true,
             vision,
         });

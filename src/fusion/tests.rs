@@ -329,6 +329,28 @@ async fn only_rejected_judge_feedback_reaches_the_successor_via_sdk_context() {
 }
 
 #[test]
+fn context_receipt_authenticates_the_entire_xml_encoded_judge_payload() {
+    let body = json!({"rationale":"x => x < 3 && x > 0\n \"a&b\" &gt;"});
+    let text = format!("```json\n{body}\n```");
+    let review = review::Review::rejected(SECOND, &json!(text)).unwrap();
+    let encoded = review
+        .payload()
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let wrapped = format!("<payload>{encoded}</payload>");
+    assert!(review.present(&json!([{"content":wrapped}])));
+    for changed in [
+        wrapped.replace(SECOND, FIRST),
+        wrapped.replace("&amp;gt;", "&gt;"),
+        wrapped.replace("x &lt; 3", "x &lt; 2"),
+    ] {
+        assert!(!review.present(&json!([changed, body["rationale"]])));
+    }
+}
+
+#[test]
 fn review_never_uses_unstructured_private_or_oversize_fields() {
     for value in [
         json!("unstructured"),
@@ -345,6 +367,82 @@ fn review_never_uses_unstructured_private_or_oversize_fields() {
 fn offer() -> Value {
     json!({"modelId":FIRST,"pattern":"solo","reasoningEffort":"high","steps":[{"role":"generation","modelId":FIRST,"reasoningEffort":"high"}]})
 }
+fn review_plan() -> Value {
+    json!({"modelId":SECOND,"pattern":"cascade","steps":[
+        {"role":"generation","modelId":SECOND},
+        {"role":"judge","modelId":FIRST},
+        {"role":"repair","modelId":THIRD}
+    ]})
+}
+async fn single_with_offer(target: Value) -> SessionRoute {
+    let r = route(&History::default(), None);
+    r.begin(&request(TASK)).unwrap();
+    r.acknowledge(200);
+    r.observe("session.fusion_resolved",&json!({
+        "routeSource":"capi_plan","fusionId":"old","turnId":"first","pattern":"single","primaryModel":FIRST,
+        "escalation":{"available":true,"target":target}
+    }));
+    r.claim(&json!({"model":FIRST,"input":TASK}), "one")
+        .await
+        .unwrap();
+    assert!(r.review_offer("sdk", "turn", DRAFT).is_none());
+    r.observe("session.fusion_completed", &finished("old"));
+    r.finish(1).unwrap();
+    r
+}
+
+#[tokio::test]
+async fn successful_single_can_only_offer_a_genuine_available_multi_model_review() {
+    let mut same = review_plan();
+    same["steps"][1]["modelId"] = SECOND.into();
+    let mut foreign = review_plan();
+    foreign["steps"][1]["modelId"] = THIRD.into();
+    for t in [offer(), same, foreign, Value::Null] {
+        let s = single_with_offer(t).await;
+        assert!(s.review_offer("sdk", "turn", DRAFT).is_none());
+    }
+    let s = single_with_offer(review_plan()).await;
+    let mint = || s.review_offer("sdk", "turn", DRAFT).unwrap();
+    let mut history = History::default();
+    history.push(
+        crate::history::Exchange {
+            id: "turn".into(),
+            prompt: TASK.into(),
+            answer: DRAFT.into(),
+            model: HIGH.into(),
+            time: 0,
+            source: "chatgpt".into(),
+            incomplete: false,
+            interrupted: false,
+        },
+        "sdk".into(),
+    );
+    assert!(mint().hint().contains("/escalate"));
+    assert!(mint().redeem("other", &history).is_err());
+    assert!(s.review_offer("sdk", "turn", " ").is_none());
+    for change in 0..6 {
+        let mut other = history.clone();
+        match change {
+            0 => other.visible[0].answer = "mismatch".into(),
+            1 => other.visible[0].prompt = "changed".into(),
+            2 => other.visible[0].id = "other turn".into(),
+            3 => other.visible[0].incomplete = true,
+            4 => other.native_session = None,
+            _ => other.visible[0].source = "copilot".into(),
+        }
+        assert!(mint().redeem("sdk", &other).is_err());
+    }
+    let review = mint().redeem("sdk", &history).unwrap();
+    assert!(!review.activity().contains("不可用"));
+    assert_eq!(review.upgrade, Some(review_plan()));
+    assert!(!review.has_handoff(&json!([TASK])));
+    assert!(review.has_handoff(&json!([TASK, DRAFT])));
+    assert!(!review.has_handoff(&json!([DRAFT, "/escalate"])));
+    let upgrade = route(&history, Some(review));
+    assert!(upgrade.begin(&request(TASK)).is_err());
+    assert!(upgrade.is_upgrade());
+}
+
 fn denied_single(target: Value) -> SessionRoute {
     let r = route(&History::default(), None);
     r.begin(&request(TASK)).unwrap();
