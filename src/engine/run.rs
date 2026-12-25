@@ -510,8 +510,8 @@ impl Conversation {
             .with_wait_timeout(Duration::MAX)
             .with_attachments(attachments);
         #[cfg(feature = "fusion-preview")]
-        let message = match route.as_ref().and_then(|r| r.provisional.as_ref()) {
-            Some(id) => message.with_client_turn_id(id.clone()),
+        let message = match &route {
+            Some(fusion) => fusion.prepare_message(message),
             None => message,
         };
         let request = async {

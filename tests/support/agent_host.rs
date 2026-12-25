@@ -192,7 +192,7 @@ pub(crate) async fn fusion_round_trip(
                 &[
                     "Fusion · 起草 · gpt-6.2-sol",
                     "Fusion · 审查 · gpt-6-luna",
-                    "Fusion 重排 · 生成 · gpt-6.2-sol",
+                    "Fusion 重排 · 生成 · gpt-6.2-sol · 已带审查意见",
                 ]
             };
             if seq == 0 {

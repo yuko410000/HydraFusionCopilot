@@ -138,10 +138,14 @@ async fn check_case(services: &Arc<Services>, fake: &Fake, live: bool, reject: b
         ensure!(log[1]["input"].to_string().contains("sample_clamp_v1"));
         ensure!(log[0]["prompt_cache_key"] != log[1]["prompt_cache_key"]);
         if reject {
+            let review = "The reversed bounds case is missing.";
             ensure!(
                 !lines.contains("sample_clamp_v1")
                     && count == 3
                     && log[2]["input"].to_string().contains("sample_clamp_v1")
+                    && log[2]["input"].to_string().matches(review).count() == 1
+                    && !lines.contains(review)
+                    && !c.record.history.import().to_string().contains(review)
             );
         }
     } else {
@@ -218,6 +222,7 @@ async fn native_fusion_host() -> Result<()> {
     .await?;
     let log = fake.log.lock();
     ensure!(log.len() == 4 && log[3]["model"] == "gpt-6.3-astra");
+    ensure!(log[2]["input"].to_string().matches("REVIEW_ONLY").count() == 1);
     let next = log[3]["input"].to_string();
     ensure!(
         next.contains("sample_clamp_v2")
@@ -323,6 +328,13 @@ async fn native_fusion_tools() -> Result<()> {
                 ensure!(
                     log[0]["prompt_cache_key"] == log[1]["prompt_cache_key"]
                         && log[1]["prompt_cache_key"] != log[2]["prompt_cache_key"]
+                );
+                ensure!(
+                    log[3]["input"]
+                        .to_string()
+                        .matches("The reversed bounds case is missing.")
+                        .count()
+                        == 1
                 );
                 native = c.record.history.native_session.clone();
             } else {

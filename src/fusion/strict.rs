@@ -260,6 +260,7 @@ impl SessionRoute {
             notice: original.to_owned(),
             original: original.to_owned(),
             draft: None,
+            review: None,
             prior: s.id.iter().cloned().collect(),
             blocked: s.policy_denial.clone()?,
             upgrade: None,

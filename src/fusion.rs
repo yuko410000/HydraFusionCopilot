@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
+mod review;
 mod strict;
 #[cfg(test)]
 mod tests;
@@ -106,6 +107,7 @@ pub(crate) struct Recovery {
     prior: Vec<String>,
     original: String,
     draft: Option<String>,
+    review: Option<review::Review>,
     blocked: String,
     upgrade: Option<Value>,
     alternate: Option<RejectedPlan>,
@@ -119,6 +121,7 @@ impl Recovery {
         includes(input, &self.original)
             && (self.upgrade.is_some() || includes(input, &self.notice))
             && self.draft.as_ref().is_none_or(|d| includes(input, d))
+            && self.review.as_ref().is_none_or(|r| r.present(input))
     }
     pub fn activity(&self) -> String {
         if let Some(rejected) = &self.alternate {
@@ -168,6 +171,7 @@ struct Progress {
     stopped: Option<String>,
     unavailable: Option<String>,
     draft: Option<String>,
+    review: Option<review::Review>,
     repair_ack: bool,
     turn_id: Option<String>,
     primary_ack: bool,
@@ -577,6 +581,7 @@ impl SessionRoute {
             notice,
             prior,
             original: original.to_owned(),
+            review: draft.as_ref().and(s.review.clone()),
             draft,
             blocked: blocked.to_owned(),
             upgrade,
@@ -672,7 +677,12 @@ impl SessionRoute {
         } else {
             "Fusion"
         };
-        let label = format!("{route} · {} · {model}", phase_title(&role));
+        let handoff = if self.resume.as_ref().is_some_and(|r| r.review.is_some()) && !review {
+            " · 已带审查意见"
+        } else {
+            ""
+        };
+        let label = format!("{route} · {} · {model}{handoff}", phase_title(&role));
         Ok(Phase {
             profile,
             review,
@@ -841,7 +851,10 @@ impl Progress {
                 if role == "judge" {
                     self.accepted = Some(match v["verdict"].as_str() {
                         Some("accept") => true,
-                        Some("reject") => false,
+                        Some("reject") => {
+                            self.review = review::Review::rejected(&model, &v["content"]);
+                            false
+                        }
                         _ => anyhow::bail!("Fusion 审查结论无效"),
                     });
                 }

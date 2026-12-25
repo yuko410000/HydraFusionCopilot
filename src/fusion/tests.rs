@@ -182,6 +182,9 @@ fn stage(kind: &str, model: &str) -> Value {
 }
 
 async fn rejected() -> SessionRoute {
+    rejected_with(Value::Null).await
+}
+async fn rejected_with(output: Value) -> SessionRoute {
     let r = route(&History::default(), None);
     resolve(&r, "old", "cascade");
     for (role, model, input) in [("primary", FIRST, TASK), ("judge", SECOND, DRAFT)] {
@@ -193,6 +196,7 @@ async fn rejected() -> SessionRoute {
         if p.review {
             assert!(r.claim(&req, "duplicate").await.is_err());
             event["verdict"] = "reject".into();
+            event["content"] = output.clone();
         } else {
             event["content"] = DRAFT.into();
         }
@@ -270,6 +274,72 @@ async fn successor_requires_new_plan_original_prompt_draft_and_notice() {
     assert!(next.finish(2).is_err());
     assert!(next.successor().unwrap().1.contains(FIRST));
     assert!(next.recovery(&recovery.notice).is_none());
+}
+
+#[tokio::test]
+async fn only_rejected_judge_feedback_reaches_the_successor_via_sdk_context() {
+    let detail = "反向边界需要覆盖\n\"lo > hi\"";
+    let output = json!({"score":1,"rationale": detail,"unrelated":"PRIVATE_SENTINEL"}).to_string();
+    let old = rejected_with(output.into()).await;
+    ack(&old);
+    let recovery = old.recovery(TASK).unwrap();
+    let notice = recovery.notice.clone();
+    assert!(!notice.contains(detail) && !notice.contains("PRIVATE_SENTINEL"));
+    let next = route(&History::default(), Some(recovery));
+    let msg = next.prepare_message(copilot_sdk::MessageOptions::new(&notice));
+    assert_eq!(msg.agent_authored, Some(true));
+    assert_eq!(msg.prompt, notice);
+    let attachment = serde_json::to_value(msg.attachments.unwrap()).unwrap();
+    let payload = &attachment[0]["payload"];
+    assert_eq!(payload["reviewer"], SECOND);
+    assert_eq!(payload["rationale"], detail);
+    assert!(!attachment.to_string().contains("PRIVATE_SENTINEL"));
+    let mut contaminated = request(&notice);
+    contaminated["previous_user_messages"] = json!([TASK, detail]);
+    assert!(next.begin(&contaminated).is_err());
+    contaminated["previous_user_messages"] = json!([TASK]);
+    contaminated["attachments"] = attachment.clone();
+    assert!(next.begin(&contaminated).is_err());
+    resolve(&next, "fresh", "single");
+    for wrong in [
+        Value::Null,
+        json!({"reviewId":"other","rationale":detail}),
+        json!({"reviewId":payload["reviewId"],"rationale":"not the review"}),
+    ] {
+        assert!(
+            next.claim(
+                &json!({"model":FIRST,"input":[TASK,DRAFT,notice,wrong]}),
+                "x"
+            )
+            .await
+            .is_err()
+        );
+    }
+    let phase = next
+        .claim(
+            &json!({"model":FIRST,"input":[TASK,DRAFT,notice,payload.to_string()]}),
+            "x",
+        )
+        .await
+        .unwrap();
+    assert!(phase.label.contains("已带审查意见"));
+    let fresh =
+        route(&History::default(), None).prepare_message(copilot_sdk::MessageOptions::new(&notice));
+    assert!(fresh.attachments.is_none() && fresh.agent_authored.is_none());
+}
+
+#[test]
+fn review_never_uses_unstructured_private_or_oversize_fields() {
+    for value in [
+        json!("unstructured"),
+        json!(r#"{"reasoning":"private"}"#),
+        json!(r#"{"rationale":"  "}"#),
+        json!(r#"{"rationale":1}"#),
+        json!(r#"{"rationale":"one","rationale":"two"}"#),
+        json!(json!({"rationale":"x".repeat(16 * 1024 + 1)}).to_string()),
+    ] {
+        assert!(review::Review::rejected(SECOND, &value).is_none());
+    }
 }
 
 fn offer() -> Value {
