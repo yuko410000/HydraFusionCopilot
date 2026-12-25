@@ -2,43 +2,20 @@
 //! Nothing here is a packet capture; no tokens, header values, prose, links,
 //! IDs or request bodies are persisted.
 use super::{label, names};
-use copilot_sdk::{CopilotHttpRequest, CopilotRequestError};
+use copilot_sdk::CopilotHttpRequest;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub fn statement(ids: &BTreeSet<String>) -> String {
     let list = ids.iter().cloned().collect::<Vec<_>>().join(", ");
     format!(
-        "Only these models are available for all steps, including review, repair and fallback: {list}. Other models including Claude are unsupported. "
+        "Only these models are available for all steps, including review, repair and fallback: {list}. "
     )
 }
 pub fn neutral(len: usize) -> String {
     let text = "This is a self-contained JavaScript exercise. Read the sample and check the function carefully. A compact response with a corrected function and small examples is enough. Keep it short and focused, and use only the code shown in the question. ";
     format!("{text:<len$.len$}")
 }
-// The original user message and the provider request stay intact. Limit this
-// opt-in comparison to the known synthetic task and the observed v2 shape.
-pub fn declare(
-    headers: &http::HeaderMap,
-    body: &mut Vec<u8>,
-    data: &mut Value,
-    sample: &str,
-    note: &str,
-) -> Result<(), CopilotRequestError> {
-    let reject = || CopilotRequestError::message("unexpected route format");
-    if data["prompt"] != sample
-        || data["plan_version"] != "2"
-        || !data["fusion_mode"].is_string()
-        || data.as_object().is_none_or(|v| v.len() != 3)
-        || headers.contains_key("content-encoding")
-    {
-        return Err(reject());
-    }
-    data["prompt"] = Value::String(format!("{note}{sample}"));
-    *body = serde_json::to_vec(data).map_err(|_| reject())?;
-    Ok(())
-}
-
 pub fn inspect(request: &CopilotHttpRequest, parsed: Option<&Value>, sample: &str) {
     let headers = &request.headers;
     let mime = match headers
@@ -173,22 +150,11 @@ fn shape(v: &Value, path: &str, field: &str, depth: u8, left: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
     #[test]
-    fn retry_changes_only_the_fixed_routing_question() {
+    fn policy_control_uses_only_the_supplied_gpt_list() {
         let ids = BTreeSet::from(["gpt-sample".to_owned()]);
         let note = statement(&ids);
+        assert!(note.contains("gpt-sample") && !note.contains("Claude"));
         assert_eq!(neutral(note.len()).len(), note.len());
-        let mut data = json!({"prompt":"test","fusion_mode":"hydrafusion-max","plan_version":"2"});
-        let mut body = serde_json::to_vec(&data).unwrap();
-        let headers = http::HeaderMap::new();
-        let original = body.clone();
-        assert!(declare(&headers, &mut body, &mut data, "other", &note).is_err());
-        assert_eq!(body, original);
-        declare(&headers, &mut body, &mut data, "test", &note).unwrap();
-        let expected = json!({"prompt":format!("{note}test"),"fusion_mode":"hydrafusion-max","plan_version":"2"});
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
-        assert!(declare(&headers, &mut body, &mut data, "test", &note).is_err());
     }
 }

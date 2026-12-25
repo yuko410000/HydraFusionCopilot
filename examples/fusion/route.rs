@@ -1,5 +1,5 @@
 //! Observe a complete, size-limited response before Runtime sees its plan.
-//! The probe never requests another route itself or edits an upstream plan.
+//! The router response is inspected without altering its model assignments.
 use super::{label, names, tag};
 use bytes::Bytes;
 use copilot_sdk::{CopilotHttpResponse, CopilotRequestError};
@@ -16,8 +16,6 @@ pub enum Refusal {
     Policy,
     /// Reject it via the SDK handler's error channel.
     Handler,
-    /// Name only the unavailable model and status.
-    Unavailable,
 }
 #[derive(Default)]
 pub struct Routes {
@@ -26,12 +24,9 @@ pub struct Routes {
     refused: AtomicUsize,
     compatible: AtomicUsize,
     first: parking_lot::Mutex<Option<String>>,
-    notice: parking_lot::Mutex<Option<String>>,
 }
 impl Routes {
-    pub fn notice(&self) -> Option<String> {
-        self.notice.lock().clone()
-    }
+    #[cfg(test)]
     pub fn refused(&self) -> bool {
         self.refused.load(Ordering::SeqCst) > 0
     }
@@ -51,12 +46,6 @@ impl Routes {
         let ids = names(&b);
         let hash = copilot_codex_cli::wire::digest(bytes);
         let same = self.first.lock().get_or_insert_with(|| hash.clone()) == &hash;
-        if let Some(reason) = self.notice() {
-            println!(
-                "unavailable notice in outgoing route={}",
-                b.contains(&reason)
-            );
-        }
         println!(
             "route request={n} raw_body_matches_first={same} GPT ids={} other model ids={}",
             ids.iter().filter(|s| s.starts_with("gpt-")).count(),
@@ -98,18 +87,6 @@ impl Routes {
             self.refused.fetch_add(1, Ordering::SeqCst);
             println!("rejected whole route before resolution: {mode:?}");
             return match mode {
-                Refusal::Unavailable if !summary.unsupported.is_empty() => {
-                    let models = summary
-                        .unsupported
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let reason = format!("{models} is unavailable.");
-                    println!("local status: {reason}");
-                    *self.notice.lock() = Some(reason.clone());
-                    Err(CopilotRequestError::message(reason))
-                }
-                Refusal::Unavailable => Err(CopilotRequestError::message("No compatible route")),
                 Refusal::Handler => Err(CopilotRequestError::message(
                     "Local model policy rejected the Fusion plan",
                 )),
@@ -139,7 +116,7 @@ impl Routes {
 struct Check {
     total: usize,
     outside: usize,
-    unsupported: BTreeSet<String>,
+    optional_claude_repair: bool,
 }
 impl Check {
     fn acceptable(&self, allowed: &BTreeSet<String>) -> bool {
@@ -154,8 +131,8 @@ fn summarize(root: &Value, allowed: &BTreeSet<String>) -> Check {
     let mut stats = Check::default();
     slots(root, false, allowed, &mut stats);
     println!(
-        "route models={} outside={} including optional escalations",
-        stats.total, stats.outside
+        "route models={} outside={} including optional escalations, Claude repair inside escalation target={}",
+        stats.total, stats.outside, stats.optional_claude_repair
     );
     stats
 }
@@ -176,15 +153,10 @@ fn slots(node: &Value, escalation: bool, allowed: &BTreeSet<String>, stats: &mut
                         || names(word).contains(word))
                 {
                     stats.total += 1;
+                    stats.optional_claude_repair |=
+                        nested && node["role"] == "repair" && word.starts_with("claude-");
                     let valid = allowed.contains(word) && word.starts_with("gpt-");
                     stats.outside += usize::from(!valid);
-                    if !valid
-                        && names(word).contains(word)
-                        && label(word) != "-"
-                        && stats.unsupported.len() < 8
-                    {
-                        stats.unsupported.insert(word.to_owned());
-                    }
                     println!(
                         "route candidate role={} field={} model={} escalation={nested} allowed={valid}",
                         tag(&node["role"]),
@@ -244,6 +216,15 @@ mod tests {
         BTreeSet::from(["gpt-fake".into()])
     }
     #[test]
+    fn single_may_still_name_claude_for_conditional_repair() {
+        let plan = json!({"model_id":"gpt-fake","escalation":{"target":{"steps":[
+            {"role":"repair","model_id":"claude-opus-5.5"}
+        ]}}});
+        let check = summarize(&plan, &allowed());
+        assert!(check.optional_claude_repair);
+        assert!(!check.acceptable(&allowed()));
+    }
+    #[test]
     fn reject_non_catalog_including_optional_paths_and_unknown_vendors() {
         let valid = json!({"plan":{"steps":[{"model_id":"gpt-fake"}]}});
         assert!(check(&valid, &allowed()));
@@ -265,17 +246,6 @@ mod tests {
             http::HeaderMap::new(),
             Box::pin(futures::stream::iter(chunks)),
         )
-    }
-    #[tokio::test]
-    async fn unavailable_notice_contains_only_the_rejected_model_and_status() {
-        let r = Routes::new(Some(Refusal::Unavailable));
-        let plan = br#"{"steps":[{"model_id":"gpt-fake"},{"model_id":"claude-opus-5.5","role":"repair"}]}"#;
-        assert!(r.inspect(reply(plan), &allowed()).await.is_err());
-        assert_eq!(
-            r.notice().as_deref(),
-            Some("claude-opus-5.5 is unavailable.")
-        );
-        assert!(r.refused());
     }
     #[tokio::test]
     async fn preserve_accepted_bytes_and_refuse_entire_mixed_plan() {

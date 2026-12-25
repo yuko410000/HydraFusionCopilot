@@ -17,13 +17,24 @@
 
 两次订阅请求均走 Codex 客户端库的加密 WebSocket，合计输入 5,608、输出 700 个令牌。两个模型分别首次调用，缓存读取均为零。用量来自模型响应，不能据此推断 GitHub 的计费。实验未将模型推理请求转发给 GitHub。
 
-另一次**模拟**审查通过时，真实 Runtime 采用了本地模拟的 Sol 初稿，报告两次调用、`outcome=completed` 且无降级。另有真实单模型 Astra 成功记录。单模型成功和模拟通过均不计作真实双模型交付。
+另一次**模拟**审查通过时，真实 Runtime 采用了本地模拟的 Sol 初稿，报告两次调用、`outcome=completed` 且无降级。此时只有一次路由，未触发 Claude，也没有发送不可用状态。另有真实单模型 Astra 成功记录。单模型成功和模拟通过均不计作真实双模型交付。
+
+## 仅在需要修复时报告不可用
+
+原始实验中，Runtime 收到错误后结束了本轮。后续在两个新的空历史会话中使用真实 GitHub 路由和本地模拟的两阶段回答验证了下面的处理。两次都没有调用真实推理模型。
+
+1. 让 Runtime 按原生方案执行。只列出 Claude 备用项不会发送通知。只有 Sol 完成初稿、Luna 收到初稿并拒绝、Runtime 实际请求 Claude、且对应的修复阶段返回本机拒绝事件后，才允许发送一次状态。
+2. 由实验程序在**原 SDK 会话**调用一次 `send_and_wait`，新增内容仅为 `claude-opus-5.5 is unavailable.`。这会创建新的会话消息。SDK 的路由请求还包含原固定题目和上一轮模型、档位。程序校验整份请求，只允许已知字段，禁止发送初稿、审查意见、失败原因或其他历史。
+3. 两次 `POST /model/fusion` 后续请求均返回 HTTP 200。新的 Fusion ID 都与各自原任务不同。新方案选择 Sol 单模型，可选升级步骤里仍含 Claude 修复。请求到达路由服务并不意味着路由服务已排除 Claude，也不能确定选中 Sol 是这条状态所致。
+4. 新方案的推理在本地拦截。检查其中一次待发请求时，发现固定题目、模拟初稿标记和不可用状态，未发现模拟审查意见的标记。尚未验证实际修复能否完成。不会将新一轮的路由成功记作上一轮修复成功。
+
+新状态通过主动发起的后续路由送达。未观察到 Runtime 自动向云端报告此错误的专用请求。[SDK 的评分入口](https://github.com/microsoft/copilot-sdk/blob/v2.0.16/rust/src/generated/rpc.rs#L34859-L34920)针对已发出的用户评分邀请，只有好评和差评，没有设置单模型权重的字段。探针不提交用户评分。
 
 ## 为什么不能只靠会话白名单
 
-- 观测到的 v2 路由请求体只有 `prompt`、`fusion_mode`、`plan_version` 三个字段。未发现模型列表或相关策略请求头。即使新会话只允许 Sol，路由仍可能返回 Astra。会话策略能影响 Runtime 的执行选择，但本次未看到它作为云端约束发出。
-- 在整份方案被拒绝时，Runtime 有时会重试路由。本地错误信息没有自动加入下一次请求。另一次仅路由实验在原生重试时为合成问题附上模型不可用状态，High 仍给出相同的条件修复模型。该实验不修改路由响应，也不证明服务端支持结构化排除。
-- 已进入执行阶段后，本次 Claude 请求被拒绝导致本轮结束。没有证据表明此时云端收到了状态。程序不会把其他模型的结果标为 Claude 的回答，也不会将普通回退算作 Fusion 成功。
+- 观测到的首次 v2 路由请求体只有 `prompt`、`fusion_mode`、`plan_version` 三个字段。同会话后续请求还可包含 `previous_turn`、`previous_user_messages`。未发现模型列表或相关策略请求头。即使新会话只允许 Sol，路由仍可能返回 Astra。
+- 在整份方案被拒绝时，Runtime 有时会重试路由。本地错误信息没有自动加入下一次请求。此前在原生重试时为合成问题附上不可用状态，High 仍给出相同的条件修复模型。已删除这个提前发送状态的选项。
+- 程序不会更改云端方案，不会把其他模型的结果标为 Claude 的回答，也不会将普通回退算作 Fusion 成功。
 
 ## 运行
 
@@ -33,11 +44,12 @@
 cargo test --locked --offline --features fusion-probe --example fusion_probe
 ```
 
-以下两条命令依赖已有登录。它们会查询目录并让 GitHub 路由固定题目，拦截真实模型推理。第二条用本地模拟回答验证交接和最终提交。
+以下命令依赖已有登录。它们会查询目录并让 GitHub 路由固定题目，拦截真实模型推理。第二条模拟审查通过，第三条模拟拒绝并验证修复失败后的状态通知。
 
 ```powershell
 cargo run --locked --example fusion_probe -- --route-only --tier high --gpt-only --scenario refactor
 cargo run --locked --features fusion-probe --example fusion_probe -- --stages review-fixture --tier high --max-calls 2
+cargo run --locked --features fusion-probe --example fusion_probe -- --stages review-rejected-fixture --tier high --max-calls 2
 ```
 
 **会消耗 ChatGPT 套餐或积分的实验**必须显式选择 `--stages chatgpt` 或 `--stages review-chatgpt`。前者要求完整方案符合目录，后者只接受原生 High 的指定两阶段，允许方案列出不执行的 Claude 备用项。后者要求 `--tier high --max-calls 2`，每个阶段最多一次，审查不通过时以失败结束。这个数字只限制单次实验，不限制日常任务。`--one-turn` 是独立的 GitHub 推理测试，可能消耗 Copilot 额度。

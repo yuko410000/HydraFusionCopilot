@@ -23,6 +23,13 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "fusion-probe")]
+#[path = "fusion/after.rs"]
+mod after;
+#[cfg(feature = "fusion-probe")]
+const REPAIR: &str = "claude-opus-5.5";
+#[cfg(feature = "fusion-probe")]
+const UNAVAILABLE: &str = "claude-opus-5.5 is unavailable.";
+#[cfg(feature = "fusion-probe")]
 #[path = "fusion/stages.rs"]
 mod stages;
 
@@ -36,9 +43,6 @@ const JUDGE: &str = "gpt-6-luna";
 
 #[derive(Parser)]
 struct Args {
-    /// On a native retry, report only the unavailable model ID and status.
-    #[arg(long,requires="gpt_only",conflicts_with_all=["prompt_policy","reject_plan","control","observe"])]
-    retry_unavailable: bool,
     /// Fixed tasks for comparing native workflow selection (routing only).
     #[arg(long,requires="route_only",value_parser=["review","refactor","race","tests"],conflicts_with="control")]
     scenario: Option<String>,
@@ -58,8 +62,10 @@ struct Args {
     /// Resolve a real route, then accept only validated subscription GPT phases.
     /// Requires --features fusion-probe. "chatgpt" and "review-chatgpt" spend
     /// plan credits. The review modes only permit one Sol draft and one Luna
-    /// judgment, with any conditional repair blocked locally.
-    #[arg(long, value_parser=["fixture","review-fixture","chatgpt","review-chatgpt"], conflicts_with_all=["reference","one_turn","observe","route_only","astra_only"])]
+    /// judgment, with any conditional repair blocked locally. After a
+    /// confirmed repair denial, send only its status as a routing-only turn.
+    /// "review-rejected-fixture" simulates a rejection without inference.
+    #[arg(long, value_parser=["fixture","review-fixture","review-rejected-fixture","chatgpt","review-chatgpt"], conflicts_with_all=["reference","one_turn","observe","route_only","astra_only"])]
     stages: Option<String>,
     /// Maximum number of actual subscription calls for this isolated canary.
     #[arg(long, value_parser=clap::value_parser!(u8).range(1..=3),default_value="3")]
@@ -174,9 +180,10 @@ impl PermissionHandler for Deny {
 struct Observe {
     routes: route::Routes,
     sample: String,
-    retry_unavailable: bool,
     #[cfg(feature = "fusion-probe")]
     stages: Option<stages::Stages>,
+    #[cfg(feature = "fusion-probe")]
+    status: after::Status,
     left: AtomicUsize,
     github_inference: bool,
     session: parking_lot::Mutex<Option<String>>,
@@ -188,7 +195,7 @@ struct Observe {
 impl CopilotRequestHandler for Observe {
     async fn send_request(
         &self,
-        mut r: CopilotHttpRequest,
+        r: CopilotHttpRequest,
         c: &CopilotRequestContext,
     ) -> std::result::Result<CopilotHttpResponse, CopilotRequestError> {
         let reject = || CopilotRequestError::message("probe boundary");
@@ -208,7 +215,7 @@ impl CopilotRequestHandler for Observe {
         if r.method == "POST" && (path == "/auto" || path == "/model/fusion" && parsed.is_none()) {
             request::inspect(&r, parsed.as_ref(), &self.sample);
         }
-        let mut data = parsed.unwrap_or_default();
+        let data = parsed.unwrap_or_default();
         let route = if path.len() <= 64
             && path
                 .bytes()
@@ -249,6 +256,13 @@ impl CopilotRequestHandler for Observe {
             && data.is_object()
             && data["model"].is_null();
         #[cfg(feature = "fusion-probe")]
+        if self.status.active() && !metadata {
+            return self
+                .status
+                .intercept(self, r, &data, bound && routing)
+                .await;
+        }
+        #[cfg(feature = "fusion-probe")]
         if let Some(stages) = &self.stages
             && bound
             && (self.routes.accepted() || stages.review_only())
@@ -260,18 +274,6 @@ impl CopilotRequestHandler for Observe {
             && !r.cancel.is_cancelled()
             && !c.cancel.is_cancelled()
         {
-            if self.retry_unavailable {
-                let payload = data["input"].to_string();
-                let original = payload.contains(&self.sample);
-                let leaked = self.routes.notice().is_some_and(|v| payload.contains(&v));
-                println!(
-                    "provider input: original test question={original} routing-only note present={leaked}"
-                );
-                if leaked || !original {
-                    self.blocked.fetch_add(1, Ordering::SeqCst);
-                    return Ok(stop_response(None));
-                }
-            }
             match stages.send(r, c, &data, &self.sample).await {
                 Ok(response) => return Ok(response),
                 Err(_) => {
@@ -301,20 +303,18 @@ impl CopilotRequestHandler for Observe {
                 && !self.allowed.contains(model)
                 && !model.starts_with("gpt-"))
             .then_some(model);
+            #[cfg(feature = "fusion-probe")]
+            if unavailable == Some(REPAIR)
+                && path == "/v1/messages"
+                && r.method == "POST"
+                && c.agent_invocation_id.is_some()
+                && c.parent_agent_id.is_none()
+            {
+                self.status.blocked_repair.store(true, Ordering::SeqCst);
+            }
             return Ok(stop_response(unavailable));
         }
         if routing {
-            if self.retry_unavailable && self.routes.refused() {
-                println!("declaring model availability on native routing retry");
-                let declaration = format!("{} ", self.routes.notice().ok_or_else(reject)?);
-                request::declare(
-                    &r.headers,
-                    &mut r.body,
-                    &mut data,
-                    &self.sample,
-                    &declaration,
-                )?;
-            }
             request::inspect(&r, Some(&data), &self.sample);
             self.routes.request(&r.body, &data);
         }
@@ -380,10 +380,6 @@ async fn phase_failure_only_reports_unavailable_to_runtime() {
 async fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(
-        !args.retry_unavailable || args.route_only || args.stages.is_some(),
-        "select --route-only or --stages"
-    );
-    ensure!(
         args.stages.is_none() || cfg!(feature = "fusion-probe"),
         "build with --features fusion-probe"
     );
@@ -405,7 +401,7 @@ async fn main() -> Result<()> {
     std::fs::write(cwd.join("sample.js"), code)?;
     let review_only = matches!(
         args.stages.as_deref(),
-        Some("review-fixture" | "review-chatgpt")
+        Some("review-fixture" | "review-rejected-fixture" | "review-chatgpt")
     );
     ensure!(
         !review_only || (!args.gpt_only && args.tier == "high" && args.max_calls == 2),
@@ -449,16 +445,13 @@ async fn main() -> Result<()> {
     } else if args.control.as_deref() == Some("neutral") {
         sample.insert_str(0, &request::neutral(note.len()));
     }
-    let reject = if args.retry_unavailable {
-        Some(route::Refusal::Unavailable)
-    } else if args.stages.is_some() && !review_only {
+    let reject = if args.stages.is_some() && !review_only {
         Some(route::Refusal::Policy)
     } else {
         args.reject_plan
     };
     let obs = Arc::new(Observe {
         sample,
-        retry_unavailable: args.retry_unavailable,
         routes: route::Routes::new(reject),
         #[cfg(feature = "fusion-probe")]
         stages: args
@@ -592,9 +585,7 @@ async fn main() -> Result<()> {
             }
             let mut rx = session.subscribe();
             *obs.session.lock() = Some(id.to_string());
-            if args.retry_unavailable {
-                obs.left.store(2, Ordering::SeqCst);
-            } else if args.route_only {
+            if args.route_only {
                 obs.left.store(3, Ordering::SeqCst);
             } else if args.stages.is_some() {
                 obs.left.store(1, Ordering::SeqCst);
@@ -709,6 +700,15 @@ async fn main() -> Result<()> {
                 let text = res.as_ref().ok().and_then(|event|event.as_ref()).and_then(|e|e.data["content"].as_str()).unwrap_or_default();
                 let matches = text.contains("Math.max") && text.contains("Math.min");
                 println!("native answer length={} contains clamp operations={matches}",text.len());
+                let rejected_fixture = args.stages.as_deref()==Some("review-rejected-fixture");
+                if stages.denial_confirmed() && res.is_err() && blocked==1 {
+                    println!("native turn stopped at conditional repair; no answer committed");
+                    obs.status.notify(&obs,&session,&fusion_ids).await?;
+                    if rejected_fixture {
+                        return Ok(());
+                    }
+                }
+                ensure!(!rejected_fixture,"repair not confirmed");
                 let proven=stages.proven()?;
                 ensure!(proven && resolved && (!outside || stages.review_only()) && !text.is_empty() && blocked==0, "inference was not confirmed");
                 return Ok(());
@@ -744,6 +744,9 @@ async fn main() -> Result<()> {
         let s = e.to_string().to_lowercase();
         let category = [
             "conditional repair unavailable",
+            "no status route received",
+            "unconfirmed follow-up route",
+            "repair not confirmed",
             "inference was not confirmed",
             "quota",
             "login",

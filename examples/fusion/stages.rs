@@ -25,6 +25,8 @@ struct Gate {
     completed: BTreeSet<String>,
     verdict: Option<Verdict>,
     repair_unavailable: bool,
+    repair_id: Option<String>,
+    repair_ack: bool,
     draft: Option<String>,
     handoff: bool,
     allowed: BTreeSet<String>,
@@ -82,6 +84,19 @@ impl Gate {
 
     fn observe(&mut self, kind: &str, v: &Value) {
         if self.closed {
+            if kind == "assistant.fusion_phase_failed"
+                && self.repair_unavailable
+                && self.repair_id.is_some()
+                && self.fusion_id.as_deref() == v["fusionId"].as_str()
+                && self.repair_id.as_deref() == v["phaseId"].as_str()
+                && v["model"] == super::REPAIR
+                && v["phaseKind"] == "repair"
+            {
+                let detail = v["errorMessage"].as_str().unwrap_or_default();
+                self.repair_ack = detail.contains(super::UNAVAILABLE)
+                    || (detail.contains(super::REPAIR)
+                        && detail.contains("local_model_unavailable"));
+            }
             return;
         }
         let id = v["fusionId"].as_str().filter(|s| !s.is_empty());
@@ -116,6 +131,7 @@ impl Gate {
                     && v["phaseKind"] == "repair"
                     && v["model"] == "claude-opus-5.5"
                 {
+                    self.repair_id = phase.map(str::to_owned);
                     self.repair_unavailable = true;
                     self.closed = true;
                     return;
@@ -223,7 +239,10 @@ pub struct Stages {
 impl Stages {
     pub fn new(models: Vec<Model>, mode: &str, cap: u8) -> Result<Self> {
         ensure!((1..=3).contains(&cap));
-        let review_only = matches!(mode, "review-fixture" | "review-chatgpt");
+        let review_only = matches!(
+            mode,
+            "review-fixture" | "review-rejected-fixture" | "review-chatgpt"
+        );
         if review_only {
             ensure!(cap == 2 && models.len() == 2);
             for (id, effort) in [(DRAFT, "medium"), (JUDGE, "high")] {
@@ -243,7 +262,12 @@ impl Stages {
                 )?;
                 (plan.account().to_owned(), Arc::new(plan))
             }
-            "fixture" | "review-fixture" => ("fixture".to_owned(), Arc::new(Fixture)),
+            "fixture" | "review-fixture" | "review-rejected-fixture" => (
+                "fixture".to_owned(),
+                Arc::new(Fixture {
+                    reject: mode == "review-rejected-fixture",
+                }),
+            ),
             _ => bail!("unsupported mode"),
         };
         let allowed = models.iter().map(|m| m.slug.clone()).collect();
@@ -261,6 +285,18 @@ impl Stages {
     }
     pub fn review_only(&self) -> bool {
         self.gate.borrow().review_only
+    }
+    pub fn fixture(&self) -> bool {
+        !self.real
+    }
+    pub fn denial_confirmed(&self) -> bool {
+        let g = self.gate.borrow();
+        g.review_only
+            && g.reviewed_pair()
+            && g.verdict == Some(Verdict::Reject)
+            && g.repair_ack
+            && !g.confirmed
+            && self.router.counts().0 == 2
     }
     pub fn observe(&self, kind: &str, v: &Value) {
         if kind.contains("fusion") || kind == "session.error" {
@@ -400,14 +436,20 @@ async fn complete_json(mut response: CopilotHttpResponse) -> Result<CopilotHttpR
     bail!("missing completed judge response")
 }
 
-struct Fixture;
+struct Fixture {
+    reject: bool,
+}
 #[async_trait::async_trait]
 impl Inference for Fixture {
     async fn open(&self, request: Value) -> Result<StreamBody> {
         let id = format!("resp_{}", uuid::Uuid::new_v4().simple());
         let mid = format!("msg_{}", uuid::Uuid::new_v4().simple());
         let text = if request["input"].to_string().contains("sample_clamp_v1") {
-            r#"{"score":5,"rationale":"Both bounds are covered."}"#
+            if self.reject {
+                r#"{"score":1,"rationale":"The reversed bounds case is missing."}"#
+            } else {
+                r#"{"score":5,"rationale":"Both bounds are covered."}"#
+            }
         } else {
             "// sample_clamp_v1\nfunction clamp(x,lo,hi){return Math.max(lo,Math.min(hi,x))}\nclamp(-1,0,1)===0; clamp(2,0,1)===1;"
         };
@@ -501,8 +543,19 @@ mod tests {
         g.observe("assistant.fusion_phase_completed", &judge);
         assert!(g.reviewed_pair());
         assert!(!g.confirmed);
+        assert!(!g.repair_ack && !g.repair_unavailable);
         g.observe("assistant.fusion_phase_started",&json!({"fusionId":"turn","phaseId":"r","phaseKind":"repair","model":"claude-opus-5.5"}));
         assert!(g.repair_unavailable);
+        assert!(!g.repair_ack);
+        let failure = json!({"fusionId":"turn","phaseId":"r","phaseKind":"repair","model":super::super::REPAIR,"errorMessage":super::super::UNAVAILABLE});
+        for wrong in ["phaseKind", "phaseId", "fusionId", "model", "errorMessage"] {
+            let mut other = failure.clone();
+            other[wrong] = json!("unrelated");
+            g.observe("assistant.fusion_phase_failed", &other);
+            assert!(!g.repair_ack);
+        }
+        g.observe("assistant.fusion_phase_failed", &failure);
+        assert!(g.repair_ack);
         for next in [
             "claude-opus-5.5",
             "gpt-6.1-sol",
@@ -536,6 +589,7 @@ mod tests {
             g.observe("assistant.fusion_phase_completed", &judge);
             g.observe("session.fusion_completed",&json!({"fusionId":"turn","finalSourceModel":DRAFT,"outcome":"completed","requestCount":2}));
             assert!(g.confirmed && g.reviewed_pair());
+            assert!(!g.repair_unavailable && !g.repair_ack);
         }
         let mut missing = drafted();
         assert!(
