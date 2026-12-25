@@ -48,6 +48,8 @@ struct Active {
 struct Stats {
     final_text: Option<bool>,
     submitted: usize,
+    #[cfg(feature = "fusion-preview")]
+    summaries: usize,
     seen: HashSet<(String, String)>,
     reports: Vec<Report>,
     prefix: Option<Prefix>,
@@ -74,7 +76,7 @@ impl Lease {
         let state = self.active.state.lock();
         if state.failed.is_some()
             || self.active.stop.is_cancelled()
-            || state.final_text != Some(true)
+            || (state.submitted > 0 && state.final_text != Some(true))
             || state.submitted != state.reports.len()
         {
             return None;
@@ -95,7 +97,15 @@ impl Lease {
         // session without a final answer. Distinguish it from a broken stream.
         #[cfg(feature = "fusion-preview")]
         if let Some(fusion) = self.fusion() {
-            fusion.finish(state.submitted)?;
+            let phases = state
+                .submitted
+                .checked_sub(state.summaries)
+                .context("压缩计数不一致")?;
+            if fusion.manual_compaction {
+                ensure!(phases == 0 && complete, "未收到完整的 Copilot 压缩结果");
+                return Ok(None);
+            }
+            fusion.finish(phases)?;
             ensure!(
                 complete && state.final_text == Some(true),
                 "Fusion 未完整返回最终回答"
@@ -291,24 +301,38 @@ impl Active {
         #[cfg(feature = "fusion-preview")]
         let (profile, branch, buffered, stage) = if let Some(f) = &self.fusion {
             ensure!(
-                !compaction && ctx.parent_agent_id.is_none(),
+                ctx.parent_agent_id.is_none(),
                 "Fusion 不能确认此辅助请求所属的阶段"
             );
-            let phase = f.claim(&raw, logical).await?;
-            let buffered = raw["stream"] != true;
-            if buffered {
-                ensure!(
-                    phase.review && (raw["stream"] == false || raw["stream"].is_null()),
-                    "Fusion 请求不支持此响应格式"
-                );
-                raw["stream"] = true.into();
-            }
-            let name = if phase.review {
-                format!("review/{}", phase.profile.selected.model)
+            if compaction {
+                let p = f.summary(&raw)?;
+                let name = format!("Copilot 上下文压缩 · {}", p.selected.model);
+                let buffered = raw["stream"] != true;
+                if buffered {
+                    ensure!(
+                        raw["stream"] == false || raw["stream"].is_null(),
+                        "压缩流格式无效"
+                    );
+                    raw["stream"] = true.into();
+                }
+                (p, branch, buffered, Some(name))
             } else {
-                branch
-            };
-            (phase.profile, name, buffered, Some(phase.label))
+                let phase = f.claim(&raw, logical).await?;
+                let buffered = raw["stream"] != true;
+                if buffered {
+                    ensure!(
+                        phase.review && (raw["stream"] == false || raw["stream"].is_null()),
+                        "Fusion 请求不支持此响应格式"
+                    );
+                    raw["stream"] = true.into();
+                }
+                let name = if phase.review {
+                    format!("review/{}", phase.profile.selected.model)
+                } else {
+                    branch
+                };
+                (phase.profile, name, buffered, Some(phase.label))
+            }
         } else {
             (self.profile.clone(), branch, false, None)
         };
@@ -318,7 +342,7 @@ impl Active {
         // summary. Only the user's active subscription model is authorized.
         // Never pass the utility model or its identity through to the plan.
         if compaction && raw.is_object() {
-            raw["model"] = Value::String(self.profile.selected.model.clone());
+            raw["model"] = Value::String(profile.selected.model.clone());
         }
         let prefix = if branch == "main" {
             self.state.lock().prefix.clone()
@@ -352,6 +376,10 @@ impl Active {
             ensure!(state.seen.insert(identity), "已拦截重复的 Copilot 请求");
             self.router.reserve()?;
             state.submitted += 1;
+            #[cfg(feature = "fusion-preview")]
+            if compaction {
+                state.summaries += 1;
+            }
         }
         let _ = self
             .events
@@ -461,6 +489,9 @@ impl CopilotRequestHandler for Adapter {
         }
         #[cfg(feature = "fusion-preview")]
         if let Some(f) = &active.fusion {
+            if f.blocked_plan() {
+                return Ok(denied());
+            }
             if r.method == "POST" && url.path() == "/model/fusion" {
                 let result = async {
                     ensure!(
@@ -475,8 +506,7 @@ impl CopilotRequestHandler for Adapter {
                     let response = forward_http(r)
                         .await
                         .map_err(|_| anyhow::anyhow!("无法连接 GitHub Fusion 路由"))?;
-                    f.acknowledge(response.status);
-                    Ok::<_, anyhow::Error>(response)
+                    f.validate_route(response).await
                 }
                 .await;
                 return match result {
@@ -494,6 +524,7 @@ impl CopilotRequestHandler for Adapter {
                 )
                 && ctx.agent_invocation_id.is_some()
                 && ctx.parent_agent_id.is_none()
+                && ctx.interaction_type.as_deref() != Some("conversation-compaction")
                 && let Ok(data) = serde_json::from_slice::<Value>(&r.body)
                 && let Some(response) = f.unavailable(&data)
             {

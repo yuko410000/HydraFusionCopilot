@@ -34,6 +34,8 @@ pub struct Conversation {
     permissions: Arc<crate::permission::Measured>,
     native: Option<(String, Session)>,
     lease: Option<crate::adapter::Lease>,
+    #[cfg(all(test, feature = "fusion-preview"))]
+    pub(crate) deny_once: Option<String>,
     branch: Branch,
     _lock: std::fs::File,
 }
@@ -72,6 +74,8 @@ impl Conversation {
             permissions,
             native: None,
             lease: None,
+            #[cfg(all(test, feature = "fusion-preview"))]
+            deny_once: None,
             branch: Branch {
                 name: "main".into(),
                 prefix,
@@ -142,7 +146,6 @@ impl Conversation {
                 visible == prompt && attachments.is_empty(),
                 "Fusion 预览仅路由当前可见的纯文字问题，请去掉附件或选择普通模型"
             );
-            ensure!(!compact, "Fusion 预览暂不提供手动压缩，请切回普通模型");
         }
         ensure!(
             compact || prompt.trim() != "/compact",
@@ -171,19 +174,21 @@ impl Conversation {
                 let first=self.native_turn((source,&p),prompt,attachments,&events,&mut turn,
                     #[cfg(feature="fusion-preview")] None).await;
                 #[cfg(feature="fusion-preview")]
-                if fusion && first.is_err() && !cancel.is_cancelled()
+                let mut first=first;
+                #[cfg(feature="fusion-preview")]
+                while fusion && first.is_err() && !cancel.is_cancelled()
                     && let Some(recovery)=self.lease.as_ref().and_then(|lease|lease.recovery(prompt))
                 {
-                    // Only a confirmed denied repair can start a successor.
+                    // Only confirmed local model denials can start a successor.
                     // Keep the same native session, but bind a new SDK turn.
                     if let Some(lease)=self.lease.take(){
                         let _=lease.finish(&mut turn,&mut self.branch);
                     }
                     self.services.router().context("请登录 ChatGPT")?.available()?;
-                    let _=events.send(Event::Activity("Fusion 修复模型不可用，正在请求 GitHub 重新编排".into()));
+                    let _=events.send(Event::Activity(recovery.activity()));
                     let notice=recovery.notice.clone();
                     turn.answer.clear();
-                    return self.native_turn((source,&p),&notice,Vec::new(),&events,&mut turn,Some(recovery)).await;
+                    first=self.native_turn((source,&p),&notice,Vec::new(),&events,&mut turn,Some(recovery)).await;
                 }
                 first
             }=>result
@@ -299,7 +304,7 @@ impl Conversation {
                 native_id.clone(),
             );
             #[cfg(feature = "fusion-preview")]
-            if let Some((notice, _)) = &successor
+            if let Some((Some(notice), _)) = &successor
                 && result.is_ok()
                 && !self.record.history.fusion_notices.contains(notice)
             {
@@ -323,7 +328,7 @@ impl Conversation {
         // Do not publish a Fusion draft or announce a successful reroute
         // until SDK completion, subscription usage and persistence all agree.
         #[cfg(feature = "fusion-preview")]
-        if fusion {
+        if fusion && !compact {
             if let Some((_, caption)) = successor {
                 let _ = events.send(Event::Text(caption));
             }
@@ -419,19 +424,25 @@ impl Conversation {
         #[cfg(feature = "fusion-preview")]
         let route = if adapter.is_some() && crate::fusion::tier(model).is_some() {
             let models = &services.plans.get().context("ChatGPT 目录不可用")?.0.models;
-            Some(Arc::new(crate::fusion::SessionRoute::new(
+            let mut f = crate::fusion::SessionRoute::new(
                 p,
                 models,
                 prompt,
                 &self.record.history,
                 events.clone(),
                 recovery,
-            )?))
+            )?;
+            f.configure(session).await?;
+            Some(Arc::new(f))
         } else {
             None
         };
         #[cfg(feature = "fusion-preview")]
         let buffered = route.is_some();
+        #[cfg(all(test, feature = "fusion-preview"))]
+        if let Some(f) = &route {
+            *f.deny_once.lock() = self.deny_once.take();
+        }
         #[cfg(not(feature = "fusion-preview"))]
         let buffered = false;
         if let Some(adapter) = adapter {
@@ -498,7 +509,21 @@ impl Conversation {
         let message = MessageOptions::new(prompt)
             .with_wait_timeout(Duration::MAX)
             .with_attachments(attachments);
-        let request = session.send_and_wait(message);
+        #[cfg(feature = "fusion-preview")]
+        let message = match route.as_ref().and_then(|r| r.provisional.as_ref()) {
+            Some(id) => message.with_client_turn_id(id.clone()),
+            None => message,
+        };
+        let request = async {
+            #[cfg(feature = "fusion-preview")]
+            if let Some(f) = &route
+                && f.is_upgrade()
+            {
+                f.escalate(session).await?;
+                return Ok(None);
+            }
+            session.send_and_wait(message).await
+        };
         tokio::pin!(request);
         if source == Source::Copilot {
             turn.submitted += 1;

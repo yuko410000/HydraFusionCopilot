@@ -28,7 +28,10 @@ fn catalog() -> Vec<Model> {
 
 fn route(h: &History, recovery: Option<Recovery>) -> SessionRoute {
     let models = catalog();
-    let profile = models.last().unwrap().profile("auto", "auto").unwrap();
+    let profile = crate::catalog::find(&models, HIGH)
+        .unwrap()
+        .profile("auto", "auto")
+        .unwrap();
     let text = recovery
         .as_ref()
         .map_or_else(|| TASK.to_owned(), |r| r.notice.clone());
@@ -67,9 +70,11 @@ fn finished(id: &str) -> Value {
 #[test]
 fn catalog_is_opt_in_and_stays_within_shared_capabilities() {
     let models = catalog();
-    let f = models.last().unwrap();
+    let f = crate::catalog::find(&models, HIGH).unwrap();
     assert_eq!(f.slug, HIGH);
-    assert_eq!(models.len(), 5);
+    assert_eq!(models.len(), 6);
+    assert!(models.iter().any(|m| m.slug == GPT));
+    assert!(models.iter().all(|m| m.slug != MAX));
     assert!(!f.vision && f.efforts.is_empty());
     assert!(f.profile("auto", "max").is_err());
     assert_eq!(f.max_window, models[1].window);
@@ -95,6 +100,7 @@ fn only_known_questions_and_this_sessions_notices_can_leave_for_routing() {
     let r = route(&h, None);
     let mut req = request(TASK);
     req["previous_user_messages"] = json!(["previous notice"]);
+    req["previous_turn"] = json!({"model_id":FIRST,"escalated":true});
     for (key, val) in [
         ("prompt", json!("another task")),
         ("file", json!("file body")),
@@ -102,6 +108,10 @@ fn only_known_questions_and_this_sessions_notices_can_leave_for_routing() {
         ("fusion_mode", json!("hydrafusion-max")),
         ("previous_turn", json!({"model_id":FIRST,"text":"private"})),
         ("previous_turn", json!({"model_id":THIRD})),
+        (
+            "previous_turn",
+            json!({"model_id":FIRST,"escalated":"hidden"}),
+        ),
     ] {
         let mut modified = req.clone();
         modified[key] = val;
@@ -260,4 +270,422 @@ async fn successor_requires_new_plan_original_prompt_draft_and_notice() {
     assert!(next.finish(2).is_err());
     assert!(next.successor().unwrap().1.contains(FIRST));
     assert!(next.recovery(&recovery.notice).is_none());
+}
+
+fn offer() -> Value {
+    json!({"modelId":FIRST,"pattern":"solo","reasoningEffort":"high","steps":[{"role":"generation","modelId":FIRST,"reasoningEffort":"high"}]})
+}
+fn denied_single(target: Value) -> SessionRoute {
+    let r = route(&History::default(), None);
+    r.begin(&request(TASK)).unwrap();
+    r.acknowledge(200);
+    r.observe("session.fusion_resolved",&json!({
+        "routeSource":"capi_plan","fusionId":"old","turnId":"first","pattern":"single","primaryModel":THIRD,
+        "fallbackModel":"claude-other","escalation":{"available":true,"target":target}
+    }));
+    assert_eq!(r.unavailable(&json!({"model":THIRD})).unwrap().status, 400);
+    r
+}
+fn denial_event() -> Value {
+    json!({"turnId":"ordinary-request","statusCode":400,"providerErrorCode":"local_model_unavailable",
+           "message":format!("Request rejected: {THIRD} is unavailable.")})
+}
+fn failed_single() -> Value {
+    json!({"fusionId":"old","turnId":"first","requestCount":0,"outcome":"failed","pattern":"single","finalSourceModel":THIRD})
+}
+
+#[test]
+fn local_denial_needs_a_correlated_zero_request_failure() {
+    for (field, value) in [
+        ("fusionId", json!("foreign")),
+        ("turnId", json!("another")),
+        ("outcome", json!("cancelled")),
+        ("requestCount", json!(1)),
+        ("finalSourceModel", json!(FIRST)),
+    ] {
+        let r = denied_single(offer());
+        let mut done = failed_single();
+        done[field] = value;
+        r.observe("session.error", &denial_event());
+        r.observe("session.fusion_completed", &done);
+        assert!(r.recovery(TASK).is_none());
+    }
+    for (field, value) in [
+        ("statusCode", json!(429)),
+        ("providerErrorCode", json!("rate_limit")),
+        ("message", json!("some other failure")),
+    ] {
+        let r = denied_single(offer());
+        let mut err = denial_event();
+        err[field] = value;
+        r.observe("session.fusion_completed", &failed_single());
+        r.observe("session.error", &err);
+        assert!(r.recovery(TASK).is_none());
+    }
+}
+
+fn recovery_after_denial(target: Value) -> Recovery {
+    let r = denied_single(target);
+    assert!(r.recovery(TASK).is_none());
+    r.observe("session.error", &denial_event());
+    r.observe("session.fusion_completed", &failed_single());
+    assert!(r.recovery("another question").is_none());
+    r.recovery(TASK).unwrap()
+}
+
+#[tokio::test]
+async fn escalation_is_a_verified_native_dispatch_with_no_duplicate_send() {
+    let r = route(&History::default(), Some(recovery_after_denial(offer())));
+    assert!(r.is_upgrade());
+    assert!(r.begin(&request(TASK)).is_err());
+    r.observe(
+        "session.escalated",
+        &json!({"fromModel":THIRD,"target":offer()}),
+    );
+    r.observe(
+        "session.fusion_resolved",
+        &json!({
+            "fusionId":"new","routeSource":"capi_plan","primaryModel":FIRST,"pattern":"single"
+        }),
+    );
+    let body = json!({"model":FIRST,"input":TASK});
+    let pending = r.claim(&body, "dispatch");
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(15), &mut pending)
+            .await
+            .is_err()
+    );
+    assert!(r.confirm_dispatch(THIRD, &offer(), Some("new-message")));
+    assert!(pending.await.unwrap().label.contains("升级"));
+    assert!(r.finish(1).is_err());
+    r.observe("session.fusion_completed", &finished("new"));
+    r.finish(1).unwrap();
+    assert!(r.successor().unwrap().1.contains("预设升级"));
+    assert!(r.recovery(TASK).is_none());
+}
+
+#[tokio::test]
+async fn upgrade_rejects_mismatched_receipts_targets_and_author() {
+    for defect in [
+        "from",
+        "target",
+        "dispatch",
+        "source",
+        "reused",
+        "missing-task",
+    ] {
+        let r = route(&History::default(), Some(recovery_after_denial(offer())));
+        let from = if defect == "from" {
+            "wrong-model"
+        } else {
+            THIRD
+        };
+        let mut target = offer();
+        if defect == "target" {
+            target["modelId"] = SECOND.into();
+        }
+        r.observe(
+            "session.escalated",
+            &json!({"fromModel":from,"target":target}),
+        );
+        r.confirm_dispatch(
+            THIRD,
+            &offer(),
+            (defect != "dispatch").then_some("dispatch"),
+        );
+        r.observe(
+            "session.fusion_resolved",
+            &json!({
+                "fusionId":if defect=="reused"{"old"}else{"new"},
+                "routeSource":if defect=="source"{"fallback"}else{"capi_plan"},
+                "pattern":"single","primaryModel":FIRST
+            }),
+        );
+        let body = json!({"model":FIRST,"input":if defect=="missing-task"{"unrelated"}else{TASK}});
+        assert!(r.claim(&body, "request").await.is_err(), "{defect}");
+        assert!(r.finish(1).is_err());
+        assert!(r.recovery(TASK).is_none());
+    }
+}
+
+#[test]
+fn a_plan_can_offer_a_conditional_repair_but_not_an_unavailable_judge() {
+    let mut target = json!({"modelId":FIRST,"pattern":"cascade","steps":[
+        {"role":"draft","modelId":FIRST},
+        {"role":"escalation","modelId":SECOND},
+        {"role":"repair","modelId":"unavailable-repair"}
+    ]});
+    let r = recovery_after_denial(target.clone());
+    assert!(r.upgrade.is_some());
+    target["steps"][1]["modelId"] = THIRD.into();
+    for item in [
+        target,
+        Value::Null,
+        json!({"modelId":FIRST,"pattern":"solo","steps":[]}),
+    ] {
+        let r = recovery_after_denial(item);
+        assert!(r.upgrade.is_none());
+        assert!(r.notice.contains("unavailable") && !r.notice.contains(TASK));
+        let mut req = request(&r.notice);
+        req["previous_turn"] = json!({"model_id":THIRD,"reasoning_effort":"medium"});
+        let next = route(&History::default(), Some(r));
+        let mut hidden = req.clone();
+        hidden["previous_turn"]["model_id"] = "unrelated".into();
+        assert!(next.begin(&hidden).is_err());
+        next.begin(&req).unwrap();
+    }
+}
+
+#[test]
+fn denied_cascade_primary_includes_only_actually_requested_unavailable_models() {
+    let r = route(&History::default(), None);
+    r.begin(&request(TASK)).unwrap();
+    r.acknowledge(200);
+    r.observe("session.fusion_resolved",&json!({
+        "routeSource":"capi_plan","fusionId":"old","turnId":"first","pattern":"cascade","primaryModel":THIRD,
+        "judgeModel":FIRST,"repairModel":"other-blocked","fallbackModel":"never-run"
+    }));
+    let mut initial = stage("primary", THIRD);
+    r.observe("assistant.fusion_phase_started", &initial);
+    r.unavailable(&json!({"model":THIRD})).unwrap();
+    assert!(r.recovery(TASK).is_none());
+    initial["errorMessage"] = format!("{THIRD} is unavailable.").into();
+    r.observe("assistant.fusion_phase_failed", &initial);
+    assert!(!r.recovery(TASK).unwrap().notice.contains("other-blocked"));
+    r.unavailable(&json!({"model":"other-blocked"})).unwrap();
+    let next = r.recovery(TASK).unwrap();
+    assert!(next.draft.is_none() && next.upgrade.is_none());
+    assert!(next.notice.contains("other-blocked") && !next.notice.contains("never-run"));
+    assert!(next.has_handoff(&json!([TASK, next.notice])));
+    assert!(!next.has_handoff(&json!([next.notice])));
+}
+
+fn strict_route(resume: Option<Recovery>) -> SessionRoute {
+    let mut models = catalog();
+    advertise(
+        &mut models,
+        &json!({"tiers":[{"fusionTier":"max","status":{"enabled":true}}]}),
+    );
+    let profile = models
+        .iter()
+        .find(|m| m.slug == GPT)
+        .unwrap()
+        .profile("auto", "auto")
+        .unwrap();
+    SessionRoute::new(
+        &profile,
+        &models,
+        TASK,
+        &History::default(),
+        crate::events::channel().0,
+        resume,
+    )
+    .unwrap()
+}
+
+fn route_reply(value: Value) -> copilot_sdk::CopilotHttpResponse {
+    let bytes = bytes::Bytes::from(value.to_string());
+    copilot_sdk::CopilotHttpResponse::new(
+        200,
+        None,
+        http::HeaderMap::new(),
+        Box::pin(futures::stream::once(async move { Ok(bytes) })),
+    )
+}
+
+#[tokio::test]
+async fn strict_uses_the_native_other_tier_only_before_any_inference() {
+    use futures::StreamExt;
+    let high = strict_route(None);
+    high.begin(&request(TASK)).unwrap();
+    let plan = json!({"steps":[{"role":"draft","model_id":FIRST},{"role":"escalation","model_id":SECOND},{"role":"repair","model_id":THIRD}]});
+    let mut reply = high
+        .validate_route(route_reply(plan.clone()))
+        .await
+        .unwrap();
+    let original = reply.body.next().await.unwrap().unwrap();
+    assert_eq!(original.as_ref(), plan.to_string().as_bytes());
+    assert!(high.blocked_plan());
+    assert!(
+        high.claim(&json!({"model":FIRST,"input":TASK}), "no")
+            .await
+            .is_err()
+    );
+    assert!(high.recovery("unrelated task").is_none());
+    let recovery = high.recovery(TASK).unwrap();
+    assert_eq!(
+        recovery.alternate.as_ref().map(|r| &r.turn),
+        high.provisional.as_ref()
+    );
+    assert_eq!(recovery.notice, TASK);
+    let max = strict_route(Some(recovery));
+    assert!(max.begin(&request(TASK)).is_err());
+    let mut req = request(TASK);
+    req["fusion_mode"] = "hydrafusion-max".into();
+    max.begin(&req).unwrap();
+    max.validate_route(route_reply(
+        json!({"steps":[{"role":"generation","model_id":FIRST}]}),
+    ))
+    .await
+    .unwrap();
+    max.observe("session.fusion_resolved",&json!({"routeSource":"capi_plan","fusionId":"new","primaryModel":FIRST,"fallbackModel":SECOND,"pattern":"single"}));
+    max.claim(&json!({"model":FIRST,"input":TASK}), "yes")
+        .await
+        .unwrap();
+    max.observe("session.fusion_completed", &finished("new"));
+    max.finish(1).unwrap();
+    let (notice, caption) = max.successor().unwrap();
+    assert!(notice.is_none() && caption.contains("仅 GPT") && caption.contains("Max"));
+    assert!(max.recovery(TASK).is_none());
+}
+#[tokio::test]
+async fn strict_checks_runtime_extras_and_never_cycles_or_retries_transport_errors() {
+    for extra in [
+        json!({"fallbackModel":"gemini-other"}),
+        json!({"followUpModel":"gpt-unknown"}),
+        json!({"critics":[{"model":THIRD}]}),
+        json!({"escalation":{"target":{"modelId":FIRST,"steps":[{"role":"repair","modelId":THIRD}]}}}),
+    ] {
+        let r = strict_route(None);
+        r.begin(&request(TASK)).unwrap();
+        r.validate_route(route_reply(json!({"model_id":FIRST})))
+            .await
+            .unwrap();
+        let mut v = json!({"routeSource":"capi_plan","fusionId":"one","primaryModel":FIRST,"pattern":"single"});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        r.observe("session.fusion_resolved", &v);
+        assert!(r.blocked_plan());
+        let m = strict_route(r.recovery(TASK));
+        let mut req = request(TASK);
+        req["fusion_mode"] = "hydrafusion-max".into();
+        m.begin(&req).unwrap();
+        m.validate_route(route_reply(json!({"model_id":THIRD})))
+            .await
+            .unwrap();
+        assert!(m.recovery(TASK).is_none());
+        assert!(m.finish(0).is_err());
+    }
+    let r = strict_route(None);
+    r.begin(&request(TASK)).unwrap();
+    r.acknowledge(502);
+    assert!(r.recovery(TASK).is_none());
+    assert!(r.check_models(&json!({"other":"no-model"})).is_err());
+    assert!(
+        r.check_models(&json!({"model_id":"untrusted value\n"}))
+            .is_err()
+    );
+}
+#[test]
+fn only_our_empty_denied_attempt_may_be_retracted() {
+    use copilot_sdk::types::SessionEventWithMetadata;
+    let item = |id: &str, k: &str, d: Value| {
+        serde_json::from_value::<SessionEventWithMetadata>(
+            json!({"id":id,"type":k,"timestamp":"2026-01-01T01:01:00Z","data":d}),
+        )
+        .unwrap()
+    };
+    let mut events = vec![
+        item(
+            "old",
+            "user.message",
+            json!({"clientTurnId":"first","content":TASK}),
+        ),
+        item("done", "assistant.message", json!({"content":"old result"})),
+        item(
+            "new",
+            "user.message",
+            json!({"clientTurnId":"retry","content":TASK}),
+        ),
+        item("err", "session.error", json!({})),
+    ];
+    let hash = digest(TASK);
+    assert_eq!(
+        strict::rejected_suffix(&events, "retry", &hash),
+        Some("new")
+    );
+    assert!(strict::rejected_suffix(&events, "first", &hash).is_none());
+    assert!(strict::rejected_suffix(&events, "retry", &digest("other")).is_none());
+    assert!(strict::rejected_suffix(&events[..3], "retry", &hash).is_none());
+    for k in [
+        "user.message",
+        "assistant.message",
+        "tool.execution_start",
+        "session.compaction_start",
+        "future.event",
+    ] {
+        events.push(item("later", k, json!({})));
+        assert!(strict::rejected_suffix(&events, "retry", &hash).is_none());
+        events.pop();
+    }
+    events[3].event.agent_id = Some("background".into());
+    assert!(strict::rejected_suffix(&events, "retry", &hash).is_none());
+}
+
+#[tokio::test]
+async fn strict_high_only_policy_does_not_request_or_offer_max() {
+    let models = catalog();
+    let p = crate::catalog::find(&models, GPT)
+        .unwrap()
+        .profile("auto", "auto")
+        .unwrap();
+    let r = SessionRoute::new(
+        &p,
+        &models,
+        TASK,
+        &History::default(),
+        crate::events::channel().0,
+        None,
+    )
+    .unwrap();
+    assert!(r.provisional.is_none());
+    r.begin(&request(TASK)).unwrap();
+    r.validate_route(route_reply(
+        json!({"primary_model":FIRST,"repair_model":THIRD}),
+    ))
+    .await
+    .unwrap();
+    assert!(r.blocked_plan() && r.recovery(TASK).is_none() && r.finish(0).is_err());
+    let mut max = strict_route(None);
+    max.mode = "hydrafusion-max";
+    let mut req = request(TASK);
+    req["fusion_mode"] = "hydrafusion-max".into();
+    max.begin(&req).unwrap();
+    max.validate_route(route_reply(json!({"model":THIRD})))
+        .await
+        .unwrap();
+    let retry = max.recovery(TASK).unwrap();
+    assert!(retry.activity().contains("请求 High"));
+    let high = strict_route(Some(retry));
+    assert!(high.begin(&request(TASK)).is_ok());
+    high.validate_route(route_reply(json!({"model":THIRD})))
+        .await
+        .unwrap();
+    assert!(high.recovery(TASK).is_none());
+}
+
+#[tokio::test]
+async fn summaries_cannot_act_as_a_fusion_role_or_run_tools() {
+    let mut r = route(&History::default(), None);
+    let raw = json!({"model":FIRST,"stream":true,"reasoning":{"effort":"low"}});
+    assert!(r.summary(&raw).is_err());
+    r.manual_compaction = true;
+    assert!(r.begin(&request(TASK)).is_err());
+    assert!(r.claim(&raw, "stage").await.is_err());
+    assert_eq!(r.summary(&raw).unwrap().selected.model, FIRST);
+    r.manual_compaction = false;
+    resolve(&r, "one", "single");
+    assert!(r.summary(&json!({"model":THIRD})).is_err());
+    assert!(
+        r.summary(&json!({"model":FIRST,"tools":[{"name":"view"}]}))
+            .is_err()
+    );
+    assert_eq!(r.summary(&raw).unwrap().selected.effort, "low");
+    assert!(r.finish(1).is_err());
+    r.claim(&raw, "first").await.unwrap();
+    r.observe("session.fusion_completed", &finished("one"));
+    r.finish(1).unwrap();
+    assert!(r.finish(2).is_err());
 }

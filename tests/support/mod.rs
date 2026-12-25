@@ -40,6 +40,9 @@ pub struct Fake {
     pub log: Mutex<Vec<Value>>,
     pub completed: Mutex<Vec<Vec<Value>>>,
     queue: Mutex<VecDeque<Answer>>,
+    // Summary calls can race the primary model. They must never consume a
+    // fixture intended for a tool or for the read-only judge.
+    pub summaries: Mutex<Option<(String, &'static str)>>,
     pub waiting: Arc<Notify>,
 }
 impl Fake {
@@ -50,9 +53,17 @@ impl Fake {
 #[async_trait]
 impl Inference for Fake {
     async fn open(&self, body: Value) -> Result<StreamBody> {
+        let summary = self
+            .summaries
+            .lock()
+            .as_ref()
+            .filter(|(key, _)| body["prompt_cache_key"] == *key)
+            .map(|(_, s)| Answer::Text(s));
         self.log.lock().push(body);
         let id = Uuid::new_v4().simple().to_string();
-        let what = self.queue.lock().pop_front().unwrap_or(Answer::Text("OK"));
+        let what = summary
+            .or_else(|| self.queue.lock().pop_front())
+            .unwrap_or(Answer::Text("OK"));
         let call = format!("call_{id}");
         let mid = format!("msg_{id}");
         let rid = format!("resp_{id}");

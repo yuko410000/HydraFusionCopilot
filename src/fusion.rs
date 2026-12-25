@@ -15,15 +15,18 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
+mod strict;
 #[cfg(test)]
 mod tests;
+mod upgrade;
 
 const HIGH: &str = "@fusion-high";
+const GPT: &str = "@fusion-gpt";
 const MAX: &str = "@fusion-max";
 
 pub(crate) fn tier(id: &str) -> Option<FusionTier> {
     match id {
-        HIGH => Some(FusionTier::High),
+        HIGH | GPT => Some(FusionTier::High),
         MAX => Some(FusionTier::Max),
         _ => None,
     }
@@ -42,11 +45,15 @@ pub(crate) fn advertise(models: &mut Vec<Model>, auto: &Value) {
         aggregate.max_output = aggregate.max_output.into_iter().chain(m.max_output).min();
     }
     for (key, name) in [(HIGH, "High"), (MAX, "Max")] {
-        if !auto["tiers"].as_array().is_some_and(|tiers| {
-            tiers.iter().any(|t| {
-                t["fusionTier"] == name.to_ascii_lowercase() && t["status"]["enabled"] == true
+        if models.iter().any(|m| m.slug == key)
+            || !auto["tiers"].as_array().is_some_and(|tiers| {
+                tiers.iter().any(|t| {
+                    t["fusionTier"] == name.to_ascii_lowercase()
+                        && t["status"]["enabled"] == true
+                        && t["status"]["pickerVisible"] != false
+                })
             })
-        }) {
+        {
             continue;
         }
         models.push(Model {
@@ -58,28 +65,90 @@ pub(crate) fn advertise(models: &mut Vec<Model>, auto: &Value) {
             ..aggregate.clone()
         });
     }
+    // Enterprise policies can remove Max while keeping High. Strict
+    // admission still makes sense with just one authorized tier.
+    if models.iter().any(|m| m.slug == HIGH) && !models.iter().any(|m| m.slug == GPT) {
+        models.push(Model {
+            slug: GPT.to_owned(),
+            name: "Fusion · 仅 GPT（严格）".to_owned(),
+            vision: false,
+            efforts: Vec::new(),
+            supports_summary: false,
+            ..aggregate
+        });
+    }
 }
 
 /// Admit only the current question, prior user questions and receipts for
 /// our own recovery notices from the same SDK session.
 pub(crate) struct SessionRoute {
     mode: &'static str,
+    strict: bool,
+    pub(crate) manual_compaction: bool,
+    pub(super) provisional: Option<String>,
     prompt: String,
     history: HashSet<String>,
     context: u32,
     models: HashMap<String, Model>,
     events: Events,
     state: watch::Sender<Progress>,
+    #[cfg(test)]
+    pub(crate) deny_once: parking_lot::Mutex<Option<String>>,
     resume: Option<Recovery>,
 }
 
 /// Kept in memory for this call only. The draft is *never* added to a router
 /// request. Runtime must supply it again in the successor model's own input.
+/// A failure before any subscription request needs only the visible
+/// question. Keep repair notices separate so missing drafts are fatal.
 pub(crate) struct Recovery {
     pub notice: String,
-    prior: String,
+    prior: Vec<String>,
     original: String,
-    draft: String,
+    draft: Option<String>,
+    blocked: String,
+    upgrade: Option<Value>,
+    alternate: Option<RejectedPlan>,
+}
+struct RejectedPlan {
+    turn: String,
+    from_max: bool,
+}
+impl Recovery {
+    fn has_handoff(&self, input: &Value) -> bool {
+        includes(input, &self.original)
+            && (self.upgrade.is_some() || includes(input, &self.notice))
+            && self.draft.as_ref().is_none_or(|d| includes(input, d))
+    }
+    pub fn activity(&self) -> String {
+        if let Some(rejected) = &self.alternate {
+            let (from, to) = if rejected.from_max {
+                ("Max", "High")
+            } else {
+                ("High", "Max")
+            };
+            return format!(
+                "Fusion {from} 方案含 {}，尚未执行，请求 {to} 重新编排",
+                self.blocked
+            );
+        }
+        if let Some(target) = &self.upgrade {
+            return format!(
+                "Fusion 主模型 {} 不可用，启用 GitHub 预设升级 · {}",
+                self.blocked,
+                target["modelId"].as_str().unwrap_or_default()
+            );
+        }
+        let stage = if self.draft.is_some() {
+            "修复模型"
+        } else {
+            "主模型"
+        };
+        format!(
+            "Fusion {stage} {} 不可用，正在请求 GitHub 重新编排",
+            self.blocked
+        )
+    }
 }
 
 #[derive(Default)]
@@ -100,6 +169,13 @@ struct Progress {
     unavailable: Option<String>,
     draft: Option<String>,
     repair_ack: bool,
+    turn_id: Option<String>,
+    primary_ack: bool,
+    zero_failure: bool,
+    other_denied: Option<String>,
+    escalation: Option<Value>,
+    rpc_confirmed: bool,
+    policy_denial: Option<String>,
 }
 
 /// Only expose catalog IDs or a short, validated model name in status text.
@@ -144,10 +220,18 @@ impl SessionRoute {
         resume: Option<Recovery>,
     ) -> Result<Self> {
         let mode = match p.selected.model.as_str() {
-            HIGH => "hydrafusion",
+            GPT if resume
+                .as_ref()
+                .and_then(|r| r.alternate.as_ref())
+                .is_some_and(|r| !r.from_max) =>
+            {
+                "hydrafusion-max"
+            }
+            HIGH | GPT => "hydrafusion",
             MAX => "hydrafusion-max",
             _ => anyhow::bail!("Fusion 档位无效"),
         };
+        let has_max = models.iter().any(|m| m.slug == MAX);
         let models: HashMap<_, _> = models
             .iter()
             .filter(|m| eligible(m))
@@ -167,18 +251,33 @@ impl SessionRoute {
         if let Some(prior) = &resume {
             prior_prompts.insert(digest(&prior.original));
         }
+        let requested = resume.as_ref().is_some_and(|r| r.upgrade.is_some());
         Ok(Self {
             mode,
+            strict: p.selected.model == GPT,
+            manual_compaction: visible.trim() == "/compact",
+            provisional: (p.selected.model == GPT
+                && has_max
+                && resume.is_none()
+                && visible.trim() != "/compact")
+                .then(|| uuid::Uuid::new_v4().to_string()),
             prompt: digest(visible),
             history: prior_prompts,
             context: p.selected.context,
             models,
             events,
             resume,
-            state: watch::channel(Progress::default()).0,
+            #[cfg(test)]
+            deny_once: Default::default(),
+            state: watch::channel(Progress {
+                requested,
+                ..Default::default()
+            })
+            .0,
         })
     }
     pub fn begin(&self, v: &Value) -> Result<()> {
+        ensure!(!self.manual_compaction, "手动压缩不应请求 Fusion 路由");
         let valid = v.as_object().is_some_and(|m| {
             m.keys().all(|key| {
                 matches!(
@@ -204,15 +303,41 @@ impl SessionRoute {
                 }))
             && (v.get("previous_turn").is_none()
                 || v["previous_turn"].as_object().is_some_and(|o| {
-                    let Some(m) = model_id(&v["previous_turn"]["model_id"])
-                        .and_then(|id| self.models.get(id))
-                    else {
+                    let Some(id) = model_id(&v["previous_turn"]["model_id"]) else {
                         return false;
                     };
-                    o.keys()
-                        .all(|k| matches!(k.as_str(), "model_id" | "reasoning_effort"))
-                        && o.get("reasoning_effort")
-                            .is_none_or(|e| m.efforts.iter().any(|x| e == x))
+                    if !o.keys().all(|k| {
+                        matches!(k.as_str(), "model_id" | "reasoning_effort" | "escalated")
+                    }) || o
+                        .get("escalated")
+                        .is_some_and(|x| !x.is_boolean() || self.history.is_empty())
+                    {
+                        return false;
+                    }
+                    if let Some(m) = self.models.get(id) {
+                        return o
+                            .get("reasoning_effort")
+                            .is_none_or(|e| m.efforts.iter().any(|x| e == x));
+                    }
+                    // A denied primary can still appear as previous_turn.
+                    self.resume
+                        .as_ref()
+                        .is_some_and(|r| r.draft.is_none() && r.blocked == id)
+                        && o.get("reasoning_effort").is_none_or(|e| {
+                            matches!(
+                                e.as_str(),
+                                Some(
+                                    "none"
+                                        | "minimal"
+                                        | "low"
+                                        | "medium"
+                                        | "high"
+                                        | "xhigh"
+                                        | "max"
+                                        | "ultra"
+                                )
+                            )
+                        })
                 }));
         ensure!(valid, "Fusion 路由消息与可见对话不一致，未发送");
         let mut ok = false;
@@ -239,10 +364,13 @@ impl SessionRoute {
         let _ = self.events.send(Event::Activity(line));
     }
     pub fn observe(&self, kind: &str, v: &Value) {
-        if !kind.contains("fusion") {
+        if !kind.contains("fusion") && !matches!(kind, "session.error" | "session.escalated") {
             return;
         }
         self.state.send_modify(|s| {
+            if !s.requested && kind != "session.fusion_route_failed" {
+                return;
+            }
             if s.stopped.is_some() {
                 return;
             }
@@ -250,9 +378,30 @@ impl SessionRoute {
                 && self
                     .resume
                     .as_ref()
-                    .is_some_and(|r| v["fusionId"] == r.prior)
+                    .is_some_and(|r| r.prior.iter().any(|id| v["fusionId"] == *id))
             {
                 s.stopped = Some("Fusion 重排沿用了失败的方案，已停止".into());
+                return;
+            }
+            if self.strict
+                && kind == "session.fusion_resolved"
+                && s.routed
+                && v["routeSource"] == "capi_plan"
+            {
+                match self.check_models(v) {
+                    Ok(Some(id)) => {
+                        self.reject_plan(s, id);
+                        return;
+                    }
+                    Err(e) => {
+                        s.stopped = Some(e.to_string());
+                        return;
+                    }
+                    Ok(None) => (),
+                }
+            }
+            if let Err(e) = self.check_upgrade(s, kind, v) {
+                s.stopped = Some(e.to_string());
                 return;
             }
             match s.observe(kind, v) {
@@ -264,11 +413,18 @@ impl SessionRoute {
     }
     pub fn finish(&self, requests: usize) -> Result<()> {
         let s = self.state.borrow();
+        if let Some(id) = &s.unavailable
+            && self.resume.as_ref().is_some_and(|r| r.upgrade.is_none())
+        {
+            anyhow::bail!(
+                "GitHub Fusion 重排后仍要求当前订阅不可用的 {id}，未执行该请求。本轮未完成"
+            )
+        }
         if let Some(error) = &s.stopped {
             anyhow::bail!("{error}")
         }
         if let Some(id) = &s.unavailable {
-            anyhow::bail!("Fusion 请求的 {id} 无法通过当前订阅执行，未调用其他模型")
+            anyhow::bail!("Fusion 请求的 {id} 无法通过当前订阅执行，已停止")
         }
         ensure!(
             s.final_model.is_some() && s.seen.len() == requests && requests > 0,
@@ -277,16 +433,27 @@ impl SessionRoute {
         Ok(())
     }
     /// Provided only after a native completion event identified the author.
-    pub fn successor(&self) -> Option<(String, String)> {
-        self.resume.as_ref()?;
+    pub fn successor(&self) -> Option<(Option<String>, String)> {
+        if !self.strict {
+            self.resume.as_ref()?;
+        }
         let state = self.state.borrow();
         let model = state.final_model.as_deref()?;
         let pattern = &state.pattern;
+        let action = if self.strict {
+            if self.mode == "hydrafusion-max" {
+                "仅 GPT · Max 已完成任务"
+            } else {
+                "仅 GPT · High 已完成任务"
+            }
+        } else if self.is_upgrade() {
+            "已按预设升级并完成任务"
+        } else {
+            "已重新编排并完成任务"
+        };
         Some((
-            self.prompt.clone(),
-            format!(
-                "*GitHub Fusion 已重新编排并完成任务 · {pattern} · ChatGPT 订阅 `{model}`*\n\n"
-            ),
+            (!self.is_upgrade() && !self.strict).then(|| self.prompt.clone()),
+            format!("*GitHub Fusion {action} · {pattern} · ChatGPT 订阅 `{model}`*\n\n"),
         ))
     }
     pub fn verify_result(&self) -> Result<()> {
@@ -296,10 +463,25 @@ impl SessionRoute {
     pub fn unavailable(&self, v: &Value) -> Option<copilot_sdk::CopilotHttpResponse> {
         let id = model_id(&v["model"])?;
         if self.models.contains_key(id) {
+            #[cfg(test)]
+            self.deny_once.lock().take_if(|denied| denied == id)?;
+            #[cfg(not(test))]
             return None;
         }
         self.state.send_modify(|s| {
+            if s.unavailable.as_deref() == Some(s.primary.as_str())
+                && s.seen.is_empty()
+                && s.roles
+                    .get("repair")
+                    .is_some_and(|names| names.contains(id))
+                && s.other_denied.is_none()
+            {
+                // Cascade can ask for its repair directly if the primary failed.
+                s.other_denied = Some(id.to_owned());
+                return;
+            }
             if s.unavailable.is_some() {
+                s.primary_ack = false;
                 s.repair_ack = false;
                 s.stopped = Some("Fusion 重复请求不可用模型，已停止".into());
             }
@@ -325,29 +507,83 @@ impl SessionRoute {
     }
     pub fn recovery(&self, original: &str) -> Option<Recovery> {
         let s = self.state.borrow();
-        if self.resume.is_some()
-            || !s.repair_ack
+        if self.strict {
+            if !s.routed || s.final_model.is_some() || digest(original) != self.prompt {
+                return None;
+            }
+            return self.alternate_tier(&s, original);
+        }
+        // A pre-minted dispatch has not spent a replan. Its conditional
+        // repair can still ask for one, but a replan cannot recurse.
+        if self.resume.is_some() && !(self.is_upgrade() && s.repair_ack)
+            || !s.routed
             || s.final_model.is_some()
-            || s.accepted != Some(false)
             || digest(original) != self.prompt
         {
             return None;
         }
         let blocked = s.unavailable.as_deref()?;
-        let mut ids = self.models.keys().map(String::as_str).collect::<Vec<_>>();
+        let mut ids = self
+            .models
+            .keys()
+            .map(String::as_str)
+            .filter(|id| *id != blocked && Some(*id) != s.other_denied.as_deref())
+            .collect::<Vec<_>>();
         ids.sort_unstable();
         let choices = ids.join(", ");
-        let notice = format!(
-            "{blocked} is unavailable. Available alternatives: {choices}. Choose an available replacement and finish the original task. The draft did not pass review. Check it against all original requirements, correct it and return the completed answer in the user's language."
-        );
+        let (notice, draft) = if s.repair_ack && s.accepted == Some(false) {
+            (
+                format!(
+                    "{blocked} is unavailable. Available alternatives: {choices}. Choose an available replacement and finish the original task. The draft did not pass review. Check it against all original requirements, correct it and return the completed answer in the user's language."
+                ),
+                Some(s.draft.clone()?),
+            )
+        } else if s.primary_ack
+            && s.seen.is_empty()
+            && s.primary == blocked
+            && (s.pattern != "single" || s.zero_failure)
+        {
+            let other = s
+                .other_denied
+                .as_ref()
+                .map(|id| format!(" {id} is unavailable."))
+                .unwrap_or_default();
+            (
+                format!(
+                    "{blocked} is unavailable.{other} Available alternatives: {choices}. Select a new Fusion plan for the original task using available models. No work has started. Complete all original requirements and answer in the user's language."
+                ),
+                None,
+            )
+        } else {
+            return None;
+        };
+        let upgrade = s
+            .escalation
+            .as_ref()
+            .filter(|offer| s.pattern == "single" && s.zero_failure && self.supports_offer(offer))
+            .cloned();
+        let notice = if upgrade.is_some() {
+            original.to_owned()
+        } else {
+            notice
+        };
+        let mut prior = self
+            .resume
+            .as_ref()
+            .map(|r| r.prior.clone())
+            .unwrap_or_default();
+        prior.push(s.id.clone()?);
         Some(Recovery {
             notice,
-            prior: s.id.clone()?,
+            prior,
             original: original.to_owned(),
-            draft: s.draft.clone()?,
+            draft,
+            blocked: blocked.to_owned(),
+            upgrade,
+            alternate: None,
         })
     }
-    pub async fn claim(&self, raw: &Value, invocation: &str) -> Result<Phase> {
+    fn profile(&self, raw: &Value) -> Result<Profile> {
         let model = model_id(&raw["model"]).context("Fusion 未提供模型标识")?;
         let entry = self
             .models
@@ -359,6 +595,28 @@ impl SessionRoute {
         };
         let mut profile = entry.profile(&self.context.to_string(), effort)?;
         profile.vision = false;
+        Ok(profile)
+    }
+    /// Compaction belongs to the session, never a Fusion role. Keep the
+    /// Runtime's own summary prompt, model and effort. No tool calls.
+    pub(crate) fn summary(&self, raw: &Value) -> Result<Profile> {
+        let state = self.state.borrow();
+        ensure!(
+            state.stopped.is_none()
+                && state.unavailable.is_none()
+                && (self.manual_compaction || (state.routed && state.id.is_some())),
+            "尚未确认可压缩的 Fusion 会话"
+        );
+        ensure!(
+            raw["tools"].is_null() || raw["tools"].as_array().is_some_and(Vec::is_empty),
+            "压缩请求不能调用工具"
+        );
+        self.profile(raw)
+    }
+    pub async fn claim(&self, raw: &Value, invocation: &str) -> Result<Phase> {
+        ensure!(!self.manual_compaction, "手动压缩不允许普通推理");
+        let profile = self.profile(raw)?;
+        let model = profile.selected.model.as_str();
         let key = format!(
             "{invocation}/{}",
             digest(serde_json::to_vec(&raw["input"])?)
@@ -367,10 +625,8 @@ impl SessionRoute {
             && self.state.borrow().seen.is_empty()
         {
             ensure!(
-                [&r.original, &r.draft, &r.notice]
-                    .into_iter()
-                    .all(|s| includes(&raw["input"], s)),
-                "重排后的请求未带齐原题、初稿和接续指令，未向订阅发送"
+                r.has_handoff(&raw["input"]),
+                "重排后的请求未带齐原题或接续内容，未向订阅发送"
             );
         }
         // The SDK delivers events and HTTP callbacks on independent channels.
@@ -379,7 +635,9 @@ impl SessionRoute {
             loop {
                 let mut result = Ok(None);
                 self.state.send_if_modified(|s| {
-                    result = s.claim(model, &key);
+                    if !self.is_upgrade() || s.rpc_confirmed || s.stopped.is_some() {
+                        result = s.claim(model, &key);
+                    }
                     false
                 });
                 if let Some(role) = result? {
@@ -390,8 +648,26 @@ impl SessionRoute {
         })
         .await
         .context("未收到匹配的 Fusion 阶段，已停止")??;
+        #[cfg(test)]
+        if std::env::var("C3_NATIVE_TEST").as_deref() == Ok("fusion-live-astra-once") {
+            ensure!(
+                self.strict
+                    && role == "single"
+                    && model == "gpt-6.3-astra"
+                    && self.state.borrow().pattern == "single",
+                "Astra 验证只允许单模型原生方案"
+            );
+        }
         let review = matches!(role.as_str(), "judge" | "critic");
-        let route = if self.resume.is_some() {
+        let route = if self.strict {
+            if self.mode == "hydrafusion-max" {
+                "Fusion 仅 GPT · Max"
+            } else {
+                "Fusion 仅 GPT · High"
+            }
+        } else if self.is_upgrade() {
+            "Fusion 升级"
+        } else if self.resume.is_some() {
             "Fusion 重排"
         } else {
             "Fusion"
@@ -426,6 +702,13 @@ impl Progress {
                     "未确认 GitHub 原生 Fusion 方案"
                 );
                 self.id = Some(id.context("缺少 Fusion 标识")?.to_owned());
+                self.turn_id = v["turnId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                if v["escalation"]["available"] == true && v["escalation"]["target"].is_object() {
+                    self.escalation = Some(v["escalation"]["target"].clone());
+                }
                 self.primary = model_id(&v["primaryModel"])
                     .context("Fusion 方案缺少主模型")?
                     .into();
@@ -446,9 +729,12 @@ impl Progress {
                     "critique" => {
                         self.add("draft", &v["primaryModel"])?;
                         self.add("revision", &v["primaryModel"])?;
-                        for critic in v["critics"].as_array().context("Fusion 未指定审查模型")?
-                        {
-                            self.add("critic", &critic["model"])?;
+                        if let Some(critics) = v["critics"].as_array() {
+                            for critic in critics {
+                                self.add("critic", &critic["model"])?;
+                            }
+                        } else {
+                            self.add("critic", &v["secondaryModel"])?;
                         }
                         ensure!(self.roles.contains_key("critic"), "Fusion 审查名单为空");
                     }
@@ -458,6 +744,19 @@ impl Progress {
                     "Fusion · {} · {}",
                     self.pattern, self.primary
                 )));
+            }
+            "session.error"
+                if self.pattern == "single"
+                    && self.turn_id.is_some()
+                    && self.seen.is_empty()
+                    && self.unavailable.as_deref() == Some(self.primary.as_str())
+                    && v["statusCode"] == 400
+                    && v["providerErrorCode"] == "local_model_unavailable"
+                    && v["message"].as_str().is_some_and(|msg| {
+                        msg.contains(&format!("{} is unavailable.", self.primary))
+                    }) =>
+            {
+                self.primary_ack = true;
             }
             _ if id.is_none() || self.id.as_deref() != id => return Ok(None),
             "assistant.fusion_phase_started" => {
@@ -487,6 +786,24 @@ impl Progress {
                 return Ok(Some(format!("Fusion · {} · {model}", phase_title(role))));
             }
             "assistant.fusion_phase_failed" => {
+                if self.unavailable.as_deref() == Some(self.primary.as_str())
+                    && self.seen.is_empty()
+                    && v["model"] == self.primary
+                    && v["phaseId"]
+                        .as_str()
+                        .and_then(|p| self.active.get(p))
+                        .is_some_and(|(role, m)| {
+                            matches!(role.as_str(), "primary" | "draft")
+                                && m == &self.primary
+                                && v["phaseKind"] == *role
+                        })
+                    && v["errorMessage"]
+                        .as_str()
+                        .is_some_and(|e| e.contains(&format!("{} is unavailable.", self.primary)))
+                {
+                    self.primary_ack = true;
+                    anyhow::bail!("Fusion 主模型 {} 不可用", self.primary)
+                }
                 if let Some(id) = self.unavailable.as_ref()
                     && let Some(phase) = v["phaseId"].as_str()
                     && self
@@ -538,6 +855,18 @@ impl Progress {
                 self.completed.insert((role, model));
             }
             "session.fusion_completed" => {
+                if self.pattern == "single"
+                    && self.seen.is_empty()
+                    && self.unavailable.as_deref() == Some(self.primary.as_str())
+                    && self.turn_id.is_some()
+                    && self.turn_id.as_deref() == v["turnId"].as_str()
+                    && v["outcome"] == "failed"
+                    && v["requestCount"] == 0
+                    && v["finalSourceModel"] == self.primary
+                {
+                    self.zero_failure = true;
+                    return Ok(None);
+                }
                 let last = model_id(&v["finalSourceModel"]).context("Fusion 缺少最终来源模型")?;
                 let confirmed = match self.pattern.as_str() {
                     "single" => self.admitted.contains("single") && last == self.primary,

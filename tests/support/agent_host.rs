@@ -99,7 +99,11 @@ async fn complete(ws: &mut Peer, chat: &str, approve: Option<bool>) -> Result<Ve
 }
 
 #[cfg(feature = "fusion-preview")]
-pub(crate) async fn fusion_round_trip(service: Arc<Services>, task: &str) -> Result<()> {
+pub(crate) async fn fusion_round_trip(
+    service: Arc<Services>,
+    task: &str,
+    strict: bool,
+) -> Result<()> {
     let host = Host::new(
         service,
         copilot_codex_cli::agent::Integration {
@@ -125,7 +129,11 @@ pub(crate) async fn fusion_round_trip(service: Arc<Services>, task: &str) -> Res
         .await?;
         let _: InitializeResult = serde_json::from_value(init.clone())?;
         let agent = &init["snapshots"][0]["state"]["agents"][0];
-        let selected = "chatgpt:@fusion-high";
+        let selected = if strict {
+            "chatgpt:@fusion-gpt"
+        } else {
+            "chatgpt:@fusion-high"
+        };
         let model = agent["models"]
             .as_array()
             .context("missing catalog")?
@@ -178,15 +186,23 @@ pub(crate) async fn fusion_round_trip(service: Arc<Services>, task: &str) -> Res
                 .iter()
                 .filter_map(|a| a["usage"]["_meta"]["copilotCodex"]["fusionStage"].as_str())
                 .collect::<Vec<_>>();
-            let expected = [
-                "Fusion · 起草 · gpt-6.2-sol",
-                "Fusion · 审查 · gpt-6-luna",
-                "Fusion 重排 · 生成 · gpt-6.2-sol",
-            ];
+            let expected: &[&str] = if strict {
+                &["Fusion 仅 GPT · Max · 生成 · gpt-6.3-astra"]
+            } else {
+                &[
+                    "Fusion · 起草 · gpt-6.2-sol",
+                    "Fusion · 审查 · gpt-6-luna",
+                    "Fusion 重排 · 生成 · gpt-6.2-sol",
+                ]
+            };
             if seq == 0 {
                 assert_eq!(stages, expected);
                 assert_eq!(text.matches("sample_clamp_v2").count(), 1);
-                assert!(text.contains("已重新编排并完成") && text.contains("gpt-6.2-sol"));
+                if strict {
+                    assert!(text.contains("仅 GPT · Max") && text.contains("gpt-6.3-astra"));
+                } else {
+                    assert!(text.contains("已重新编排并完成") && text.contains("gpt-6.2-sol"));
+                }
                 assert!(!text.contains("sample_clamp_v1") && !text.contains("REVIEW_ONLY"));
             } else {
                 assert!(stages.is_empty() && expected.iter().all(|s| text.contains(s)));

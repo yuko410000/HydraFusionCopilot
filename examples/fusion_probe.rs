@@ -49,6 +49,10 @@ struct Args {
     /// GPT IDs must also be in the ChatGPT plan. No Google credentials are used.
     #[arg(long,value_enum,requires="route_only",conflicts_with_all=["gpt_only","reference","astra_only","one_turn","observe","stages"])]
     family_pool: Option<family::Pool>,
+    /// Add a local allowlist in the temporary repo, with this exact catalog fallback.
+    /// Verify repository enforcement independently before applying the SDK host list.
+    #[arg(long, requires = "family_pool")]
+    repo_fallback: Option<String>,
     /// Also name the requested pool in the fixed synthetic task (diagnostic only).
     #[arg(long, requires = "family_pool")]
     describe_pool: bool,
@@ -550,6 +554,13 @@ async fn main() -> Result<()> {
             if let Some(agy) = &agy {
                 family::intersect(&mut ids, agy)?;
             }
+            if let Some(fallback) = &args.repo_fallback {
+                let file = family::repo_policy(&ids, fallback)?;
+                let dir = cwd.join(".github");
+                std::fs::create_dir(&dir)?;
+                std::fs::write(dir.join("allowed_models.txt"), file)?;
+                println!("repository fallback={fallback} exact IDs={}", ids.len());
+            }
             if args.describe_pool {
                 let list = ids.iter().cloned().collect::<Vec<_>>().join(", ");
                 let note = format!(
@@ -617,7 +628,7 @@ async fn main() -> Result<()> {
             || args.gpt_only
             || args.astra_only
             || (args.stages.is_some() && !review_only);
-        if policy && !args.dynamic_policy {
+        if policy && !args.dynamic_policy && args.repo_fallback.is_none() {
             println!("policy allowed_models={ids:?}");
             o.policy = o.policy.with_allowed_models(ids.iter().cloned());
         }
@@ -645,6 +656,15 @@ async fn main() -> Result<()> {
             let prior=history.iter().filter(|e|e.event_type=="user.message" || e.event_type.starts_with("assistant.") || e.event_type.starts_with("session.fusion_")).count();
             println!("new SDK session={} prior dialogue events={prior}",stamp(&fresh));
             ensure!(prior==0,"unexpected history");
+            if let Some(fallback)=&args.repo_fallback {
+                let before=session.rpc().model().list().await?;
+                let from_repo=before.list.iter().filter_map(|m|m["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+                println!("repository alone models={} exact={}",from_repo.len(),from_repo==ids);
+                ensure!(from_repo==ids && from_repo.len()==before.list.len(),"repository policy mismatch");
+                let applied=session.rpc().model().set_allowed_models(copilot_sdk::rpc::ModelSetAllowedModelsRequest{allowed_models:Some(ids.iter().cloned().collect())}).await?;
+                println!("repository plus host effective={} fallback={}",applied.effective_allowed_models.as_ref().map_or(0,Vec::len),label(applied.fallback_model.as_deref().unwrap_or_default()));
+                ensure!(applied.fallback_model.as_ref()==Some(fallback),"repository fallback mismatch");
+            }
             if args.dynamic_policy{
                 let before=session.rpc().model().list().await?.list.len();
                 let applied = session.rpc().model().set_allowed_models(copilot_sdk::rpc::ModelSetAllowedModelsRequest{
@@ -865,6 +885,9 @@ async fn main() -> Result<()> {
     result.map_err(|e| {
         let s = e.to_string().to_lowercase();
         let category = [
+            "repository policy mismatch",
+            "repository fallback mismatch",
+            "fallback or catalog outside",
             "no matching gemini",
             "family test route not observed",
             "no eligible gemini model",

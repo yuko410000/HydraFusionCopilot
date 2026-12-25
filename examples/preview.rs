@@ -118,7 +118,10 @@ async fn main() -> Result<()> {
         .choose(Some("gpt-6.3-astra"), Some("272k"), Some("low"))
         .or_else(|_| plan.choose(None, None, None))?;
     #[cfg(feature = "fusion-preview")]
-    let p = plan.choose(Some("@fusion-high"), None, None).unwrap_or(p);
+    let p = plan
+        .choose(Some("@fusion-high"), None, None)
+        .or_else(|_| plan.choose(Some("@fusion-max"), None, None))
+        .unwrap_or(p);
     #[cfg(feature = "fusion-preview")]
     eprintln!(
         "Preview route · High {} · Max {} · selected {}",

@@ -1,10 +1,71 @@
 # 原生 Fusion 与 ChatGPT 订阅验证
 
-**Fusion High 已完成一次真实订阅端到端验证。** GitHub 选定 Sol 起草、Luna 审查。审查拒绝后，原方案要求当前订阅不可用的 Claude 修复。宿主在同一个 Copilot 会话里请求了一次新方案，GitHub 选择 Sol 单独完成，最终文本由 ChatGPT 订阅里的 Sol 生成。GitHub 仍可能指定订阅外的模型。
+**“仅 GPT”和 Fusion High 都已完成真实订阅验证。** 仅 GPT 测试先拒绝含 Claude 的方案，随后由 Max 选择 Astra 单独回答。普通 High 曾经由 Sol 起草、Luna 审查、重排后的 Sol 交付。这两次验证中，路由与阶段分配都来自 GitHub，模型调用都使用本项目的 ChatGPT 订阅授权。
 
 本地分支 `experiment/fusion-probe` 使用 Copilot SDK 2.0.16、Runtime 1.0.129 和项目的 ChatGPT 订阅适配器。只有使用 `fusion-preview` 构建的 CLI 和 VS Code Agent Host 提供实验入口。默认构建保持原状。
 
-## 一次真实完成记录
+## 只接受 GPT 的原生方案
+
+预览提供 **Fusion · 仅 GPT（严格）**，CLI 选择 `@fusion-gpt`。账号开放 High 即可使用，Max 可用时才允许另一档重排。原有 High、Max 入口仍保留，适合允许方案包含未执行的非 GPT 条件修复步骤的场景。三个入口都只会把推理交给当前 ChatGPT 订阅中匹配的 GPT。
+
+1. 在当前 SDK 会话应用 ChatGPT 和 Copilot 模型目录的交集。仓库规则可以继续缩小范围。宿主复核实际生效的模型名单。
+2. 新会话先请求原生 High，追问优先沿用 SDK 已确认的档位。核对 GitHub 返回的模型分工，还要检查 Runtime 补充的备用、追问和预设升级目标。即使只在条件修复步骤里出现名单外的型号，也拒绝执行这份方案。
+3. 只有确定存在名单外模型且尚未执行任何推理时，才在同一个会话用 SDK 的 `set_fusion_tier` 请求另一个已开放的档位处理原题。档位可能先处于待生效状态，宿主会核对实际发出请求的档位。两份方案都不合规就结束。网络错误、额度错误、用户取消和已开始执行的任务都不会触发换档。
+4. 不更改服务端返回的方案。由 Runtime 执行获准的原生工作流，工具、权限和审查仍由 Copilot 管理。标准和实验入口均不会把普通回退算成一次 Fusion 成功。
+
+**限制生效的位置**　这是本机的方案准入条件。GitHub 仍然可能返回名单外的模型，也可能只给出单模型方案。已公开的[企业 Fusion 模型设置](https://docs.github.com/en/copilot/how-tos/administer-copilot/manage-for-enterprise/manage-availability-of-default-models#configuring-models-available-for-copilot-fusion)允许管理员限制云端选池，关闭必要的前沿模型可能使 Max 无法使用。本项目不修改企业或账号设置。
+
+### 多模型与长任务
+
+默认试用入口是 **ChatGPT · Fusion High**。对于有明确完成标准的多步任务，High 可能采用 Cascade。主模型负责工具和工作区，只读 Judge 检查草稿，审查通过即可结束。如实际要求调用订阅之外的模型，宿主会拒绝该调用。严格入口检查所有备用分支，可能拒绝本可由两个 GPT 完成的协作。
+
+[GitHub 的技术说明](https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/)指出，Fusion 会根据近期对话、切换成本和缓存情况判断是否改变工作流。主对话保留在主模型上，审查者只拿需要的上下文。大多数轮次走 Single。服务端发现某个角色不健康时可能改选一个健康模型，并没有公开的逐角色替换表。
+
+宿主保持原生会话。主模型、审查模型和上下文摘要分别使用独立的缓存键。缓存是否实际命中由上游返回的用量确认，不能由复用缓存键推断。严格模式如需改档，只允许撤回带本次唯一标记、文本一致、无模型或工具执行记录的失败提交。发现其他消息、后台活动或未知事件时保留原记录并停止。真实路由配合模拟模型连续两轮验证中，首问路由两次，追问直接在 Max 路由一次，每轮当前问题只在主模型输入中出现一次。
+
+[SDK 的无限会话](https://github.com/microsoft/copilot-sdk/blob/v2.0.16/rust/src/types.rs#L1421-L1432)默认在使用量到达 80% 时开始后台压缩，到达 95% 仍未完成才等待。生产构建沿用 Runtime 的设置，实际阈值以会话元数据为准。手动输入 `/compact` 同样由 Copilot 生成摘要。摘要使用 Runtime 选定、当前订阅可用的 GPT，计入订阅用量，与 Fusion 的起草、审查和修复分开统计。摘要模型不匹配、请求带工具或无法确认所属会话时停止。
+
+用固定示例和模拟模型做了两组独立回归。自动压缩组导入 12 条合成历史，Runtime 报告输入预算 24,000、压缩阈值 19,200。它先生成摘要，再由 Sol 起草和 Luna 审查。手动组在审查通过后输入 `/compact`，没有额外的 GitHub 路由。两组都在原会话追问并确认主模型实际收到摘要。上述回归使用真实 Runtime 和 GitHub 路由，没有消耗真实模型推理来检验摘要质量。
+
+### 仅 GPT 的真实完成记录
+
+2026 年 12 月 26 日，在空临时目录，用下文同一道 `clamp` 题测试。SDK 确认 9 个 GPT 候选。High 的条件修复型号是 Claude Opus 5.5，整份方案在推理前被拦截。在同一个 SDK 会话请求 Max，拿到原生 `capi_plan` 的 Single 方案，使用 GPT-6.3 Astra。两次路由，一次真实订阅推理，零工具调用。未向 GitHub 或 Google 提交模型推理。
+
+| 输入令牌 | 输出令牌 | 其中思考 | 缓存读取 | 正文首字 | 模型耗时 | 测试总耗时 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,357 | 1,009 | 123 | 0 | 11.19 秒 | 22.81 秒 | 34.05 秒 |
+
+Runtime 确认完成，最终回答 2,005 个字符。程序核对了返回文本包含函数、上下界处理、NaN 和测试，未实际执行生成的示例。上述数字记录于去重修正之前，后续用本地模拟模型验证了去重，未重跑真实请求。此处验证的是一份纯 GPT 单模型方案，尚未实测全案只含 GPT 或 Gemini 的多模型协作。
+
+### 仓库备用型号对照
+
+在两个不同的临时 Git 仓库里，使用 [Copilot 的仓库白名单](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#repository-level-models-allowlist-githuballowed_modelstxt)并单独核对目录，再叠加 SDK 的 `set_allowed_models`。每个会话的初始历史为空，模型推理全部阻断。
+
+| 允许的型号 | 本地策略确认的备用型号 | GitHub High 对同一道重构题的分工 | Runtime |
+| --- | --- | --- | --- |
+| 9 个 GPT | GPT-6.3 Astra | Sol 起草、Luna 审查、Claude Opus 条件修复 | 拒绝，拦截普通回退 |
+| 9 个 GPT 加 4 个 Gemini | Gemini 4 Neon | Sol 起草、Luna 审查、Claude Opus 条件修复 | 拒绝，拦截普通回退 |
+
+两次 HTTP 200 的路由请求体摘要相同，都未带模型策略相关的请求头。单独测 Max 时，仅 GPT 组的重构题、混合组的并发题都返回了可接受的 Astra 单模型方案，Runtime 补充的备用型号是 GPT-6 Sol。由此只能确认这两次方案符合白名单，无法保证下一次的分工。Gemini 在这组实验中只参与候选名单核对，未提交 Google 或 GitHub 模型推理。
+
+复现上述仓库对照时，在原有 `--family-pool gpt` 的路由测试中加 `--repo-fallback gpt-6.3-astra`，或在 `--family-pool gpt-gemini --agy-catalog` 的测试中加 `--repo-fallback gemini-4-neon`。型号必须来自当前目录。测试程序只写自己创建的临时仓库。
+
+## 备用、升级和重排
+
+[原生分工事件](https://github.com/microsoft/copilot-sdk/blob/v2.0.16/rust/src/generated/session_events/payloads.rs#L3974-L4000)里这几个字段含义不同。
+
+| 字段 | 用途 |
+| --- | --- |
+| `fallbackModel` | 主模型无法执行时的备用型号。不能据此推断每个步骤都附带一份替代名单 |
+| `repairModel` | Cascade 中按需修正初稿的模型 |
+| `followUpModel` | 后续追问的推荐型号 |
+| `escalation.target` | 可选的更强模型或整份工作流，由 GitHub 预先给定 |
+
+普通 High 和 Max 实验入口会核对 Runtime 的拒绝事件和零调用记录。若首选模型不可用并且 GitHub 给出了可运行的升级方案，会使用原生 [`session.escalate`](https://github.com/microsoft/copilot-sdk/blob/v2.0.16/rust/src/generated/rpc.rs#L19979-L20005) 派发接续任务。该 RPC 允许传指导文字，没有自选目标型号参数。方案事件、派发回执和实际阶段必须匹配。无可用升级时，允许在原会话请求一次新的原生方案。原生升级后若确实需要订阅外的条件修复，仍可走一次审查拒绝后的重排。重排不能递归。
+
+使用真实 GitHub 路由和模拟模型时，模拟 Luna 仅首次调用不可用，原生 Single 升级成 Sol 起草、Luna 审查的 Cascade。模拟审查通过和拒绝的两条路径均完成了同会话追问。拒绝路径在实际需要 Claude 修复时请求了新的 Sol 方案。另一次将 Luna 完全移出目录，未启用仍需 Luna 审查的升级方案，重排得到 Sol 单模型。也观察过 Max 首选和重排均给出 Opus，整轮失败且没有提交订阅推理。
+
+## 普通 High 的真实完成记录
 
 2026 年 12 月 25 日，在空仓库运行合成的 `clamp` 重构题。禁用工具，未发送项目文件。两次路由均收到 GitHub HTTP 200 和原生 `session.fusion_resolved` 的 `routeSource=capi_plan`。第二次使用新的 Fusion ID。所有推理均走 ChatGPT 订阅。
 
@@ -38,7 +99,7 @@
 
 另一次**模拟**审查通过时，真实 Runtime 采用了本地模拟的 Sol 初稿，报告两次调用、`outcome=completed` 且无降级。此时只有一次路由，未触发 Claude，也没有发送不可用状态。另有真实单模型 Astra 成功记录。单模型成功和模拟通过均不计作真实双模型交付。
 
-## 仅在需要修复时报告不可用
+## 条件修复模型何时报告不可用
 
 原始实验中，Runtime 收到错误后结束了本轮。后续在两个新的空历史会话中使用真实 GitHub 路由和本地模拟的两阶段回答验证了下面的处理。两次都没有调用真实推理模型。
 
@@ -57,7 +118,26 @@
 - 在整份方案被拒绝时，Runtime 有时会重试路由。本地错误信息没有自动加入下一次请求。此前在原生重试时为合成问题附上不可用状态，High 仍给出相同的条件修复模型。已删除这个提前发送状态的选项。
 - 程序不会更改云端方案，不会把其他模型的结果标为 Claude 的回答，也不会将普通回退算作 Fusion 成功。
 
+## 企业策略与模型范围
+
+企业所有者在 **AI controls → Copilot → Models → Configure Copilot Fusion models** 可以按模型设定可用状态。仍需满足常规模型策略、用户席位和产品候选表。见 [GitHub 企业模型设置](https://docs.github.com/en/copilot/how-tos/administer-copilot/manage-for-enterprise/manage-availability-of-default-models#configuring-models-available-for-copilot-fusion)。个人 SDK 会话的 `allowedModels` 和仓库的 `fallback` 均不能代替这项云端设置。
+
+[Fusion 档位表](https://docs.github.com/en/copilot/concepts/models/copilot-fusion#copilot-fusion-effort-level-availability-by-copilot-plan)将 High、Max 都列为 Copilot Business 和 Copilot Enterprise 可用。管理员策略可以继续缩小范围。如果只需要管模型，GitHub 有[企业账户单独使用 Copilot Business](https://docs.github.com/en/copilot/concepts/enterprise/about-enterprise-accounts-for-copilot-business)的方案。单开 [GitHub Enterprise Cloud 试用](https://docs.github.com/en/enterprise-cloud%40latest/admin/overview/setting-up-a-trial-of-github-enterprise-cloud#features-not-included-in-the-trial)不包含 Copilot。给持有个人付费 Copilot 套餐的账号分配企业席位会取消其个人套餐，详见[席位分配说明](https://docs.github.com/en/copilot/reference/copilot-billing/seat-assignment)。
+
+验证时使用有权限的隔离测试环境，先记录可见档位，再检查仅保留 GPT 后 High 能否得到不包含 Claude 的完整 Cascade，核对主模型、审查、修复、备用和升级目标。先运行下文的 `--route-only` 探针，确认分工再决定是否验证推理。禁止必需模型时 Max 可能消失。此项目尚未在企业策略下实测，企业设置也不承诺第三方订阅的计费方式。
+
+| 探针结果 | 结论 |
+| --- | --- |
+| High 返回 Sol 起草、Luna 审查、Astra 条件修复，且其他分支也只含订阅 GPT | 拿到了符合要求的多模型方案，随后仍要验证执行和原生完成事件 |
+| High 只给 Single | 当次只证明单模型可路由，不能推断管理员策略永远禁止协作 |
+| 回复中仍有 Claude | 先检查所用身份、席位和 Fusion 专用策略，不能以本机会话名单替代云端策略验证 |
+| Max 从档位目录消失 | 不再尝试 Max，若 High 仍可用则单独验证 High |
+
+这些是判定条件。已观测的个人订阅结果见上文，尚未观测到表中第一行的企业样例。
+
 ## Gemini 候选和跨家族审查
+
+[GitHub 的 Auto 与 Fusion 候选表](https://docs.github.com/en/copilot/reference/ai-models/supported-models#supported-ai-models-for-auto-model-selection-and-copilot-fusion)当前列出 OpenAI、Anthropic 和 Microsoft 的模型。普通 Copilot 目录里能看到 Gemini 不代表它可参加 Fusion。企业策略可以缩小可用范围，不能据此推断可以添加新模型。
 
 在 2026 年 12 月 25 日的对照中，每次都使用新的空会话。第一轮路由只允许固定的题目，每次放行一条原始 GitHub 路由请求。拦截了普通回退和所有后续模型推理。下表的分工来自服务端返回的方案，不能算作执行成功。
 
@@ -101,11 +181,11 @@ New-Item -ItemType Directory -Path (Split-Path $trial) -Force | Out-Null
 & .\target\debug\examples\preview.exe $code $trial
 ```
 
-在 VS Code Agent Host 的新会话选择 **ChatGPT · Fusion High（实验 · GitHub 路由）**。实际目录按账号启用的档位显示。Max 仍是实验入口，上述三次真实推理验证只覆盖了 High。若使用终端，从模型列表选择 `@fusion-high` 或 `@fusion-max`。普通 ChatGPT 和 GitHub Copilot 模型仍保留各自的处理方式。
+VS Code Agent Host 试用默认优先选择 **ChatGPT · Fusion High**。如需排除含非 GPT 备用项的整份方案，选择 **ChatGPT · Fusion · 仅 GPT（严格）**。实际目录按账号启用的档位显示。单独指定档位时可选择 High 或 Max。若使用终端，从模型列表选择 `@fusion-gpt`、`@fusion-high` 或 `@fusion-max`。普通 ChatGPT 和 GitHub Copilot 模型仍保留各自的处理方式。恢复会话时，宿主通过 AHP 的 `ChatState.draft.model` 提供已保存的模型和选项，不写入问题内容。
 
 - **数据范围**　选择实验档位后，GitHub 收到当前问题、可能的历史问题、上次模型和思考档位。发生重排时还会收到模型不可用通知、可用 GPT 名单和接续要求。不会在路由体里附加工具输出、初稿或审查意见。订阅端会收到原生 Copilot 组织的推理输入，可能包含工具返回的文件内容。权限仍由 Copilot 管理。
-- **执行范围**　按两个目录的交集检查实际模型请求。模型和思考强度由原生方案选定。当前支持纯文本问题，Copilot 可执行原生工具。附件、无法确认所属阶段的压缩和子代理请求会被阻止。普通模型仍使用原来的上下文管理。
-- **失败处理**　只允许在原生审查拒绝且实际修复模型被确认不可用后接续一次。不会因传输错误、普通回退、取消或再次失败自动重排。工具已执行的更改不随模型失败回滚。失败的初稿不作为成功回答交付。
+- **执行范围**　按两个目录的交集检查实际模型请求。模型和思考强度由原生方案选定。当前支持纯文本问题，Copilot 可执行原生工具。支持原生自动压缩和手动 `/compact`。附件、未能验证的压缩和子代理请求会被阻止。普通模型仍使用原来的上下文管理。
+- **失败处理**　仅 GPT 最多检验 High 和 Max 两份方案。普通 High、Max 按前述规则处理主模型或条件修复模型不可用的情况。不会因传输错误、普通回退、取消或再次失败自动重排。工具已执行的更改不随模型失败回滚。失败的初稿不作为成功回答交付。
 - **核对用量**　同一会话输入 `/usage` 查看最近请求的角色、实际模型、耗时与缓存命中。重排时最终回答前会注明新方案和实际回答模型。跨模型切换只传递可见问答，宿主生成的接续消息和审查文本不加入导出历史。
 
 在真实 GitHub 路由配合本地模拟模型的测试中，原生工具成功读取临时文件，重排后原会话可以继续追问。另一项测试通过本机 WebSocket 交换 AHP 消息，验证只交付一份最终回答、`/usage` 不提交请求、可以切回普通 GPT。这两项没有新增真实订阅推理。
@@ -129,7 +209,17 @@ cargo run --locked --features fusion-probe --example fusion_probe -- --stages re
 
 在最后一条命令末尾添加 `--repair-offer astra`、`--repair-offer others` 或 `--repair-offer escalate`，可分别检查两种替代建议和 SDK 升级请求。它们都会阻止后续真实推理。
 
-**真实用量**　独立探针中，`--stages chatgpt` 或 `--stages review-chatgpt` 会消耗 ChatGPT 套餐或积分。前者要求完整方案符合目录，后者只接受原生 High 的指定两阶段，允许方案列出不执行的 Claude 备用项。后者要求 `--tier high --max-calls 2`，每个阶段最多一次，审查不通过时以失败结束。`--one-turn` 是独立的 GitHub 推理测试，可能消耗 Copilot 额度。集成测试中的 `native_fusion_live` 需要独立显式启用，最多提交三次订阅推理。测试上限不适用于日常会话。
+已配置登录时，可通过以下命令验证压缩、追问和改档。会发送固定问题给 GitHub 路由，模拟推理不读取真实项目。
+
+```powershell
+$env:C3_NATIVE_TEST = 'fusion-fixture'
+cargo test --locked --offline --features fusion-preview --lib native_fusion_automatic -- --ignored --nocapture
+cargo test --locked --offline --features fusion-preview --lib native_fusion_compact -- --ignored --nocapture
+cargo test --locked --offline --features fusion-preview --lib native_fusion_limited -- --ignored --nocapture
+Remove-Item Env:C3_NATIVE_TEST
+```
+
+**真实用量**　独立探针中，`--stages chatgpt` 或 `--stages review-chatgpt` 会消耗 ChatGPT 套餐或积分。前者要求完整方案符合目录，后者只接受原生 High 的指定两阶段，允许方案列出不执行的 Claude 备用项。后者要求 `--tier high --max-calls 2`，每个阶段最多一次，审查不通过时以失败结束。`--one-turn` 是独立的 GitHub 推理测试，可能消耗 Copilot 额度。集成测试中的 `native_fusion_live` 需要独立显式启用，最多提交三次订阅推理。`native_fusion_astra_once` 使用独立开关，只允许一次经过核对的 Astra 单模型订阅回答。测试上限不适用于日常会话。
 
 ## 参考
 

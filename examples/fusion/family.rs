@@ -106,6 +106,16 @@ pub fn intersect(ids: &mut BTreeSet<String>, agy: &BTreeSet<String>) -> Result<(
     Ok(())
 }
 
+/// Only used inside this probe's empty temporary Git repository. The
+/// fallback is an exact catalog ID. Reject wildcards and extra directives.
+pub fn repo_policy(ids: &BTreeSet<String>, fallback: &str) -> Result<String> {
+    ensure!(ids.contains(fallback) && ids.iter().all(|id| label(id)!="-" && (id.starts_with("gpt-")||id.starts_with("gemini-"))),"fallback or catalog outside the selected pool");
+    Ok(format!(
+        "fallback: {fallback}\n{}\n",
+        ids.iter().cloned().collect::<Vec<_>>().join("\n")
+    ))
+}
+
 pub fn exact_request(v: &Value, sample: &str) -> bool {
     !sample.is_empty()
         && v.as_object().is_some_and(|o| o.len() == 3)
@@ -124,6 +134,20 @@ mod tests {
     use clap::Parser;
     use serde_json::json;
 
+    #[test]
+    fn repo_rule_accepts_only_literal_catalog_items() {
+        let mut ids = BTreeSet::from(["gpt-alpha".into(), "gemini-beta".into()]);
+        assert_eq!(
+            repo_policy(&ids, "gemini-beta").unwrap(),
+            "fallback: gemini-beta\ngemini-beta\ngpt-alpha\n"
+        );
+        assert!(repo_policy(&ids, "other-id").is_err());
+        for bad in ["gpt-*", "gpt-a\nfallback: id", "claude-z", "gemini-b#note"] {
+            ids.insert(bad.to_owned());
+            assert!(repo_policy(&ids, "gpt-alpha").is_err());
+            ids.remove(bad);
+        }
+    }
     #[test]
     fn agy_only_filters_existing_native_ids() {
         let input = parse_catalog(

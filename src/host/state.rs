@@ -39,8 +39,14 @@ impl Host {
         let mut meta = json!({});
         if let Some(r) = &record {
             let (source, p) = self.services.selected(r)?;
-            model = Some(json!({"id":label(source,&p.selected.model),"config":{
-                "thinkingLevel":p.selected.effort,"contextSize":p.selected.context}}));
+            let mut config = json!({});
+            if p.effort.is_some() {
+                config["thinkingLevel"] = p.selected.effort.into();
+            }
+            if source == Source::ChatGpt {
+                config["contextSize"] = p.selected.context.into();
+            }
+            model = Some(json!({"id":label(source,&p.selected.model),"config":config}));
             if let Some(first) = r.history.visible.first() {
                 title = short_title(&first.prompt);
             }
@@ -74,9 +80,15 @@ impl Host {
         let summary = json!({"provider":PROVIDER,"title":title,"status":1,"resource":resource,"createdAt":modified,
             "modifiedAt":modified,"workingDirectories":[self.dir],"defaultChat":chat_uri,
             "chats":[{"title":title,"resource":chat_uri,"status":1}]});
+        // VS Code hydrates its model picker from ChatState.draft.model,
+        // including the empty session seeded by the preview launcher. Never
+        // restore user input into the editor or synthesize a submitted turn.
+        let draft = model
+            .as_ref()
+            .map(|model| json!({"text":"","origin":{"kind":"user"},"model":model}));
         let chat: ChatState =
             serde_json::from_value(json!({"resource":chat_uri,"title":title,"status":1,
-            "modifiedAt":modified,"turns":turns,"workingDirectories":[self.dir],
+            "modifiedAt":modified,"turns":turns,"draft":draft,"workingDirectories":[self.dir],
             "config":{"values":approval.values()}}))?;
         let mut store = self.store.lock();
         approval.check(store.restricted)?;
@@ -527,4 +539,50 @@ fn short_title(text: &str) -> String {
         .chars()
         .take(60)
         .collect()
+}
+
+#[cfg(all(test, feature = "fusion-preview"))]
+#[test]
+fn restored_rooms_have_separate_model_selections_and_empty_input() -> Result<()> {
+    use crate::support::{Fake, models};
+    let cwd = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let mut entries = models()?;
+    entries.retain(|m| m.slug == "gpt-6.3-astra");
+    crate::fusion::advertise(
+        &mut entries,
+        &json!({"tiers":[{"fusionTier":"high","status":{"enabled":true}}]}),
+    );
+    let fake = Arc::new(Fake::default());
+    let service = Arc::new(Services::offline(
+        state.path(),
+        cwd.path(),
+        entries,
+        fake.clone(),
+        1,
+    ));
+    let catalog = service.ready(Source::ChatGpt).unwrap();
+    let mut sessions = Vec::new();
+    for (name, window, effort) in [
+        ("@fusion-high", "272000", "auto"),
+        ("gpt-6.3-astra", "872000", "low"),
+    ] {
+        let p = catalog.choose(Some(name), Some(window), Some(effort))?;
+        let record = service.new_record(Source::ChatGpt, &p)?;
+        record.save(state.path())?;
+        sessions.push((record.id, name, p));
+    }
+    let host = Host::new(service, Default::default())?;
+    for (id, name, p) in sessions {
+        let chat = host.snapshot(&uri("chat", &id))?;
+        let state = &chat["state"];
+        let _: ChatState = serde_json::from_value(state.clone())?;
+        ensure!(state["turns"] == json!([]) && state["draft"]["text"] == "");
+        let selected = &state["draft"]["model"];
+        ensure!(selected["id"] == format!("chatgpt:{name}"));
+        ensure!(selected["config"]["contextSize"] == p.selected.context);
+        ensure!(selected["config"]["thinkingLevel"].as_str() == p.effort.as_deref());
+    }
+    ensure!(fake.log.lock().is_empty());
+    Ok(())
 }

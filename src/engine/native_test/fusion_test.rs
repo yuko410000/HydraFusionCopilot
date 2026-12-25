@@ -213,7 +213,7 @@ async fn native_fusion_host() -> Result<()> {
     ));
     crate::support::checked(
         &svc,
-        crate::support::agent_host::fusion_round_trip(svc.clone(), TASK),
+        crate::support::agent_host::fusion_round_trip(svc.clone(), TASK, false),
     )
     .await?;
     let log = fake.log.lock();
@@ -341,4 +341,515 @@ async fn native_fusion_tools() -> Result<()> {
     .await;
     svc.shutdown().await;
     run
+}
+
+const MAP: &str =
+    "What does the JavaScript Array.map() method return? Answer in a single sentence.";
+const ILLUSTRATION: &str = "做一个 HTML，用内联 SVG 绘制一只小企鹅骑独轮车的 2D 动画。脚要踩踏板，车轮要转动，身体要保持平衡。网页可以直接打开，不用外部资源。";
+const ANSWER: &str = "It returns a new array of the callback results.";
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Case {
+    Escalate,
+    RepairAfterEscalation,
+    NoJudge,
+    Max,
+    Strict,
+}
+
+fn pool_fixture() -> Result<Vec<crate::catalog::Model>> {
+    let mut models = fixtures()?;
+    for name in [
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6.2-astra",
+        "gpt-6.1-terra",
+        "gpt-5.6-luna",
+    ] {
+        let mut extra = models[0].clone();
+        extra.slug = name.into();
+        models.push(extra);
+    }
+    crate::fusion::advertise(
+        &mut models,
+        &json!({"tiers":[{"fusionTier":"max","status":{"enabled":true}}]}),
+    );
+    Ok(models)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "signed-in routing only, identical synthetic question, local summaries"]
+async fn native_fusion_compact() -> Result<()> {
+    compact_case(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "signed-in routing only, synthetic history and local summaries"]
+async fn native_fusion_automatic() -> Result<()> {
+    compact_case(true).await
+}
+
+async fn compact_case(automatic: bool) -> Result<()> {
+    if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("fusion-fixture") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let fake = Arc::new(Fake::default());
+    let svc = Arc::new(Services::offline(
+        state.path(),
+        dir.path(),
+        pool_fixture()?,
+        fake.clone(),
+        10,
+    ));
+    let run = async {
+        let p =
+            svc.catalog(Source::ChatGpt)
+                .await?
+                .choose(Some("@fusion-high"), Some("32k"), None)?;
+        let controls = Controls {
+            interactive: false,
+            permissions: Arc::new(Terminal::new(dir.path().canonicalize()?, false)),
+            input: None,
+            integration: Integration {
+                available_tools: Some(vec![]),
+                ..Default::default()
+            },
+        };
+        let mut record = svc.new_record(Source::ChatGpt, &p)?;
+        if automatic {
+            for i in 0..12 {
+                record.history.visible.push(crate::history::Exchange {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    prompt: format!("Inspect synthetic clamp example {i}."),
+                    answer: " sample marker".repeat(930),
+                    source: "chatgpt".into(),
+                    model: "gpt-6.2-sol".into(),
+                    time: 0,
+                    incomplete: false,
+                    interrupted: false,
+                });
+            }
+        }
+        let mut c = Conversation::open(svc.clone(), record, controls)?;
+        let prefix = |k: &str| crate::wire::cache_key(&c.record.account, &c.record.id, k);
+        let (main, summary) = (prefix("main"), prefix("compaction"));
+        *fake.summaries.lock() = Some((summary.clone(), "COMPACTED_SAMPLE_MATH"));
+        let mut native = None;
+        let mut summaries = 0;
+        for (n, q) in [
+            TASK,
+            "/compact",
+            "Which edge case was missed? Answer in one line.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if automatic && n == 1 {
+                continue;
+            }
+            if q != "/compact" {
+                fake.next([
+                    Answer::Text(DRAFT),
+                    Answer::Text(r#"{"score":5,"rationale":"Accepted."}"#),
+                ]);
+            }
+            let (tx, mut rx) = events::channel();
+            let result = c.send(q, vec![], tx, CancellationToken::new()).await;
+            let mut shown = String::new();
+            let mut routed = false;
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    Event::Activity(s) if s.contains("Fusion") || s.contains("压缩") => {
+                        routed |= s.contains("请求 GitHub");
+                        eprintln!("{s}");
+                    }
+                    Event::Text(s) => shown.push_str(&s),
+                    Event::ToolStart { .. } => anyhow::bail!("unexpected tool"),
+                    _ => (),
+                }
+            }
+            let turn = result?;
+            if n == 0 {
+                native = c.record.history.native_session.clone();
+            }
+            ensure!(native.is_some() && native == c.record.history.native_session);
+            ensure!(shown == turn.answer && !shown.contains("COMPACTED_SAMPLE_MATH"));
+            let log = fake.log.lock();
+            ensure!(c.record.requests == log.len() && turn.reports.len() == turn.submitted);
+            let contexts = c.record.native_context.as_ref().context("no usage")?;
+            summaries = log
+                .iter()
+                .filter(|r| r["prompt_cache_key"] == summary)
+                .count();
+            eprintln!(
+                "turn {n} {contexts} summaries={summaries} requests={}",
+                log.len()
+            );
+            if let Some(r) = log.iter().find(|r| r["prompt_cache_key"] == summary) {
+                eprintln!(
+                    "summary model={} effort={}",
+                    r["model"], r["reasoning"]["effort"]
+                );
+                ensure!(r["tools"].is_null());
+            }
+            ensure!(
+                log.iter()
+                    .all(|r| r["model"].as_str().is_some_and(|s| s.starts_with("gpt-")))
+            );
+            if q == "/compact" {
+                ensure!(
+                    !routed
+                        && turn.answer.contains("已压缩")
+                        && turn.submitted == 1
+                        && c.record.history.visible.len() == 1
+                );
+                ensure!(summaries == 1 && log.last().unwrap()["prompt_cache_key"] == summary);
+            } else {
+                ensure!(routed && turn.answer == DRAFT);
+                if n == 2 {
+                    let last = log
+                        .iter()
+                        .rev()
+                        .find(|r| r["prompt_cache_key"] == main)
+                        .context("main request")?;
+                    let input = last["input"].to_string();
+                    ensure!(
+                        input.contains(q) && input.contains("COMPACTED_SAMPLE_MATH"),
+                        "summary missing on continuation"
+                    );
+                }
+            }
+        }
+        ensure!(summaries > 0, "no summary");
+        c.close().await;
+        Ok(())
+    };
+    crate::support::checked(&svc, run).await
+}
+
+async fn primary_case(case: Case) -> Result<()> {
+    if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("fusion-fixture") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let mut models = pool_fixture()?;
+    // The first case simulates only a temporary denial. The missing-judge
+    // fixture instead has a catalog in which Luna never becomes available.
+    let escalate = matches!(case, Case::Escalate | Case::RepairAfterEscalation);
+    let (tier, task, answer) = match case {
+        Case::Strict => ("@fusion-gpt", TASK, REPAIRED),
+        Case::Max => ("@fusion-max", ILLUSTRATION, "SYNTHETIC_ART"),
+        _ => ("@fusion-high", MAP, ANSWER),
+    };
+    if case == Case::NoJudge {
+        models.retain(|m| m.slug != "gpt-6-luna");
+    }
+    let fake = Arc::new(Fake::default());
+    let svc = Arc::new(Services::offline(
+        state.path(),
+        dir.path(),
+        models,
+        fake.clone(),
+        6,
+    ));
+    let run = async {
+        let p = svc
+            .catalog(Source::ChatGpt)
+            .await?
+            .choose(Some(tier), None, None)?;
+        let controls = Controls {
+            interactive: false,
+            permissions: Arc::new(Terminal::new(dir.path().canonicalize()?, false)),
+            input: None,
+            integration: Integration {
+                available_tools: Some(vec![]),
+                ..Default::default()
+            },
+        };
+        let mut c =
+            Conversation::open(svc.clone(), svc.new_record(Source::ChatGpt, &p)?, controls)?;
+        if escalate {
+            c.deny_once = Some("gpt-6-luna".into());
+        }
+        let mut native = None;
+        let follow = if case == Case::Strict {
+            "Debug this intermittent failure: two callers share a Promise in a cache. Cancelling either aborts both, and after invalidation the previous request sometimes replaces a newer result. Design a minimal fix, explain the invariant, and include a deterministic concurrency test. Review the fix independently before returning it."
+        } else {
+            "What about an empty input? Answer in one sentence."
+        };
+        for (n, question) in [task, follow].into_iter().enumerate() {
+            let expected = if n == 0 { answer } else { "SECOND_OK" };
+            if case == Case::RepairAfterEscalation && n == 0 {
+                fake.next([
+                    Answer::Text("It changes the input array."),
+                    Answer::Text(r#"{"score":1,"rationale":"It returns a new array."}"#),
+                    Answer::Text(expected),
+                ]);
+            } else {
+                fake.next([Answer::Text(expected)]);
+                if escalate || n == 1 || case == Case::Max {
+                    fake.next([Answer::Text(r#"{"score":5,"rationale":"Accepted."}"#)]);
+                }
+            }
+            let (tx, mut rx) = events::channel();
+            let sent = tokio::time::timeout(
+                Duration::from_secs(65),
+                c.send(question, vec![], tx, CancellationToken::new()),
+            )
+            .await?;
+            let mut shown = String::new();
+            let (mut routes, mut usage) = (0, 0);
+            while let Ok(e) = rx.try_recv() {
+                match e {
+                    Event::Activity(s) if s.contains("Fusion") => {
+                        routes += usize::from(s.contains("请求 GitHub Fusion 分配模型"));
+                        eprintln!("{s}");
+                    }
+                    Event::Text(s) => shown.push_str(&s),
+                    Event::Usage { .. } => usage += 1,
+                    Event::ToolStart { .. } => anyhow::bail!("unexpected tool"),
+                    _ => (),
+                }
+            }
+            eprintln!("turn {n} routes={routes} model requests={usage}");
+            if case == Case::Max
+                && let Err(e) = &sent
+            {
+                ensure!(
+                    e.to_string().contains("重排后仍要求")
+                        && usage == 0
+                        && routes == 2
+                        && shown.is_empty()
+                        && c.record.history.visible.is_empty()
+                );
+                eprintln!(
+                    "task failed as expected: Max chose another ineligible plan, no inference"
+                );
+                break;
+            }
+            let turn = sent?;
+            ensure!(turn.submitted == usage && turn.reports.len() == usage && usage > 0);
+            ensure!(
+                turn.answer == expected
+                    && shown.ends_with(expected)
+                    && c.record.history.visible.len() == n + 1
+            );
+            ensure!(
+                c.record.history.visible[n].prompt == question
+                    && c.record.history.visible[n].answer == expected
+            );
+            let log = fake.log.lock();
+            if case == Case::Strict {
+                let input = log[log.len() - usage]["input"].to_string();
+                let copies = input.matches(question).count();
+                eprintln!("turn {n} copies of current question={copies}");
+                if n > 0 {
+                    ensure!(
+                        routes == 1 && shown.contains("仅 GPT · Max"),
+                        "expected a direct Max follow-up"
+                    );
+                }
+                ensure!(
+                    copies == 1 && input.matches(task).count() == 1,
+                    "duplicate or missing input"
+                );
+            }
+            ensure!(
+                log.iter()
+                    .all(|r| r["model"].as_str().is_some_and(|s| s.starts_with("gpt-")))
+            );
+            if n == 0 {
+                native = c.record.history.native_session.clone();
+                ensure!(native.is_some() && log[0]["input"].to_string().contains(task));
+                if escalate {
+                    ensure!(
+                        log.len() >= 2
+                            && log[0]["model"] == "gpt-6.2-sol"
+                            && log[1]["model"] == "gpt-6-luna"
+                    );
+                }
+                match case {
+                    Case::Strict => ensure!(
+                        usage == 1
+                            && routes == 2
+                            && shown.contains("仅 GPT · Max")
+                            && log[0]["model"] == "gpt-6.3-astra"
+                    ),
+                    Case::NoJudge => ensure!(
+                        shown.contains("重新编排")
+                            && log.iter().all(|r| r["model"] != "gpt-6-luna")
+                    ),
+                    Case::Escalate => {
+                        ensure!(shown.contains("预设升级") && usage == 2 && routes == 1)
+                    }
+                    Case::RepairAfterEscalation => ensure!(
+                        shown.contains("重新编排")
+                            && usage == 3
+                            && routes == 2
+                            && log[2]["input"]
+                                .to_string()
+                                .contains("It changes the input array.")
+                    ),
+                    Case::Max => break,
+                }
+            } else {
+                ensure!(native == c.record.history.native_session);
+                ensure!(log[log.len() - usage]["input"].to_string().contains(
+                    if case == Case::Strict {
+                        "sample_clamp_v2"
+                    } else {
+                        answer
+                    }
+                ));
+            }
+        }
+        c.close().await;
+        Ok(())
+    };
+    crate::support::checked(&svc, run).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "real routing after a temporary primary denial with synthetic replies"]
+async fn native_fusion_primary() -> Result<()> {
+    primary_case(Case::Escalate).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "real routing with unavailable primary and judge, synthetic replies"]
+async fn native_fusion_reroute() -> Result<()> {
+    primary_case(Case::NoJudge).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "real Max route with synthetic replies, require terminal failure on another incompatible plan"]
+async fn native_fusion_max() -> Result<()> {
+    primary_case(Case::Max).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "upgrade and repair replan with synthetic replies"]
+async fn native_fusion_rescue() -> Result<()> {
+    primary_case(Case::RepairAfterEscalation).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "strict native policy across tiers with synthetic replies"]
+async fn native_fusion_limited() -> Result<()> {
+    primary_case(Case::Strict).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "strict native Fusion in local AHP with synthetic replies"]
+async fn native_fusion_hybrid() -> Result<()> {
+    if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("fusion-fixture") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let fake = Arc::new(Fake::default());
+    fake.next([Answer::Text(REPAIRED), Answer::Text("REGULAR_OK")]);
+    let svc = Arc::new(Services::offline(
+        state.path(),
+        dir.path(),
+        pool_fixture()?,
+        fake.clone(),
+        2,
+    ));
+    crate::support::checked(
+        &svc,
+        crate::support::agent_host::fusion_round_trip(svc.clone(), TASK, true),
+    )
+    .await?;
+    let log = fake.log.lock();
+    ensure!(log.len() == 2 && log.iter().all(|r| r["model"] == "gpt-6.3-astra"));
+    ensure!(log[1]["input"].to_string().contains("sample_clamp_v2"));
+    Ok(())
+}
+
+/// No tools, no real project, a single invocation of the fixed synthetic
+/// fixture. The independent test-only admission gate checks the chosen role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires explicit authorization for one subscription Astra response"]
+async fn native_fusion_astra_once() -> Result<()> {
+    if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("fusion-live-astra-once") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let home =
+        PathBuf::from(std::env::var_os("C3_HOME").context("isolated authorization required")?);
+    ensure!(home.is_absolute());
+    let auth = Auth::new(&home, "default", crate::auth::client()?)?;
+    let svc = Arc::new(Services::new(state.path(), dir.path(), Some(auth), 1));
+    let run = async {
+        let p = svc
+            .catalog(Source::ChatGpt)
+            .await?
+            .choose(Some("@fusion-gpt"), None, None)?;
+        let ctrl = Controls {
+            interactive: false,
+            permissions: Arc::new(Terminal::new(dir.path().canonicalize()?, false)),
+            input: None,
+            integration: Integration {
+                available_tools: Some(vec![]),
+                ..Default::default()
+            },
+        };
+        let mut c = Conversation::open(svc.clone(), svc.new_record(Source::ChatGpt, &p)?, ctrl)?;
+        let (tx, mut rx) = events::channel();
+        let response = c.send(TASK, vec![], tx, CancellationToken::new()).await;
+        c.close().await;
+        let mut routes = 0;
+        let mut tools = 0;
+        let mut visible = false;
+        let mut reports = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                Event::Activity(s) if s.contains("Fusion") => {
+                    if s.contains("请求 GitHub Fusion 分配模型") {
+                        routes += 1;
+                    }
+                    eprintln!("{s}");
+                }
+                Event::ToolStart { .. } | Event::ToolInput { .. } => tools += 1,
+                Event::Usage { report, .. } => {
+                    reports += 1;
+                    eprintln!("{report}");
+                }
+                Event::Text(s) if s.starts_with("*GitHub Fusion") => {
+                    visible =
+                        s.contains("仅 GPT") && s.contains("single") && s.contains("gpt-6.3-astra");
+                }
+                _ => (),
+            }
+        }
+        let count = svc.router().unwrap().counts();
+        eprintln!(
+            "routes={routes} live={} reports={reports} tools={tools} caption={visible}",
+            count.0
+        );
+        let turn = response?;
+        ensure!(
+            (1..=2).contains(&routes)
+                && tools == 0
+                && reports == 1
+                && count == (1, Some(1))
+                && visible
+        );
+        ensure!(
+            turn.submitted == 1 && turn.reports.len() == 1 && c.record.history.visible.len() == 1
+        );
+        let answer = turn.answer.to_lowercase();
+        let code = answer.contains("clamp") && answer.contains("min") && answer.contains("max");
+        let tests = answer.contains("test") || answer.contains("assert") || answer.contains("测试");
+        eprintln!(
+            "final chars={} clamp={code} tests={tests} nan={}",
+            answer.chars().count(),
+            answer.contains("nan")
+        );
+        ensure!(code && tests && answer.contains("nan"));
+        Ok(())
+    };
+    crate::support::checked(&svc, run).await
 }
