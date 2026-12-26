@@ -13,11 +13,17 @@ High 的 Astra 是首份方案的条件修复角色，不是备用或宿主重�
 
 选择 **Copilot Fusion → High / Max** 时，GitHub 负责路由。Hydra 不设置云端候选名单、不改写角色、不自动换档，原生方案、Runtime 补充目标和实际推理都必须符合当前会话和订阅的交集。未选档的新 `fusion` 会话优先 High；普通 Auto、显式档位和恢复的会话不被改写。
 
+**审查与修复**：Judge 和 Critic 可以在同一阶段多次调用工具、读取结果并继续推理。轮数由 Runtime 决定；同一审查阶段内输入摘要不变，即使换了调用 ID 也会拦截。每次新推理仍占用请求预算。
+
+Cascade 起草或审查调用失败后，只接受 Runtime 明确指向原方案 Repair 的交接。核对失败阶段、目标阶段、实际模型、修复成功事件、最终来源和用量后，保留原生 `degraded` 回执并向用户提示。失败请求可能没有上游用量，但不会撤销去重或退还本地请求预算。普通回退、无关降级和部分输出不视为修复成功。
+
 本地回放使用已校验的 Runtime、模拟账号、模拟路由和模拟推理，覆盖审查通过、同会话追问后拒绝并修复、拒绝越界方案、Max 单模型以及阻止普通回退。另从启用工具的长上下文 GPT 会话切换到较小窗口的 Fusion High，核对原生 `model_switch` 压缩成功、起草模型收到摘要且仍能使用工具。摘要单独走 Standard，不计入 Fusion 阶段请求数：
 
 ```powershell
 cargo test --locked --offline --lib native_fusion_replay -- --ignored --nocapture
 ```
+
+回放还会通过 SDK 附加合成 PNG，检查图片到达起草模型的 `input_image`、图片数据未进入路由请求。Judge 连续两次使用只读 `view`，每次都核对后续输入含对应文件内容；再分别模拟审查和起草断流，核对修复交接及提示。此测试不操作系统剪贴板，也不请求付费视觉推理。
 
 `native_fusion_stdio_live` 另需先构建默认程序、完成 `vscode setup` 并显式授权。`C3_NATIVE_TEST=fusion-stdio-catalog` 只查目录；`fusion-stdio-live` 和 `fusion-stdio-max` 分别会提交真实 High 和 Max 合成题并消耗订阅额度。Cargo 的 `--offline` 不限制运行时联网。
 

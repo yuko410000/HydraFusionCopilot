@@ -3,7 +3,7 @@ use super::{
     models::{Catalog, needs_restored_tier},
     picker::{Change, Choice},
 };
-use crate::runtime;
+use crate::{fusion::FusionNotice, runtime};
 use anyhow::{Context, Result, ensure};
 use copilot_sdk::{Client, ClientMode};
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
@@ -257,16 +257,18 @@ pub(super) async fn run(
                     let params = &rpc["params"];
                     let event = &params["event"];
                     if let (Some(session), Some(kind)) = (params["sessionId"].as_str(), event["type"].as_str())
-                        && let Some(message) = handler.fusion.observe(session, kind, &event["data"]) {
-                        // 保留原生事件，在 idle 前另行通知宿主未通过的最终校验。
-                        let error = json!({"jsonrpc":"2.0","method":"session.event","params":{
+                        && let Some(notice) = handler.fusion.observe(session, kind, &event["data"]) {
+                        let (kind, data) = match notice {
+                            FusionNotice::Error(message) => ("session.error", json!({"errorType":"query","message":message})),
+                            FusionNotice::Warning(message) => ("session.warning", json!({"warningType":"hook_output","message":message})),
+                        };
+                        let notification = json!({"jsonrpc":"2.0","method":"session.event","params":{
                             "sessionId":session, "event":{
                                 "id":uuid::Uuid::new_v4().to_string(),"timestamp":event["timestamp"],
-                                "parentId":event["parentId"],"ephemeral":true,"type":"session.error",
-                                "data":{"errorType":"query","message":message}
+                                "parentId":event["parentId"],"ephemeral":true,"type":kind,"data":data
                             }
                         }});
-                        write(&mut host_out, &serde_json::to_vec(&error)?).await?;
+                        write(&mut host_out, &serde_json::to_vec(&notification)?).await?;
                     }
                     if let Some(session) = params["sessionId"].as_str() {
                         if event["type"] == "session.idle" && let Some(message) = handler.picker.notice(session) {

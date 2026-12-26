@@ -52,6 +52,7 @@ impl Catalog {
         });
         let mut variants = Vec::new();
         let mut fusion = None;
+        let mut fusion_vision = true;
         for row in rows.iter_mut().filter(|row| native(row)) {
             let Some(id) = row["id"].as_str().filter(|id| is_gpt(id)) else {
                 continue;
@@ -97,6 +98,8 @@ impl Catalog {
             {
                 continue;
             }
+            // 路由发生在粘贴之后，不能只看目录里第一个 GPT 的图片能力。
+            fusion_vision &= model.vision && row["capabilities"]["supports"]["vision"] == true;
             fusion.get_or_insert_with(|| {
                 let mut entry = json!({"id":FUSION,"name":"HydraFusion · GPT",
                     "capabilities":{"supports":{"tool_calls":true,"streaming":true}}});
@@ -143,6 +146,7 @@ impl Catalog {
                 })
                 .collect();
             if !efforts.is_empty() {
+                entry["capabilities"]["supports"]["vision"] = fusion_vision.into();
                 entry["supportedReasoningEfforts"] = json!(efforts);
                 entry["defaultReasoningEffort"] = efforts[0].into();
                 if session {

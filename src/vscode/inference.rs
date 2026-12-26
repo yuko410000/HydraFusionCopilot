@@ -5,7 +5,7 @@ use crate::{
     events,
     fusion::NativeFusion,
     plan::TurnLink,
-    router::{Branch, Router},
+    router::{Branch, Router, upstream_error, upstream_status},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -191,7 +191,10 @@ impl Handler {
         self.router.reserve()?;
         let mut download = prepared.open_for(Some(&TurnLink::default())).await?;
         if !streaming {
-            let response = download.read_response().await?;
+            let response = download
+                .read_response()
+                .await
+                .map_err(|e| upstream_error(upstream_status(&e).unwrap_or(502), e.to_string()))?;
             if let Some(speed) = speed {
                 speed.completed(download.service_tier.as_deref());
             }
@@ -212,7 +215,12 @@ impl Handler {
                     Err(e) => {
                         let message = e.to_string();
                         router.note_failure(&message);
-                        let data = json!({"type":"error","code":"inference_interrupted","message":message});
+                        let code = match upstream_status(&e) {
+                            Some(504) => "upstream_timeout",
+                            Some(502) => "upstream_error",
+                            _ => "inference_interrupted",
+                        };
+                        let data = json!({"type":"error","code":code,"message":message});
                         yield Ok(Bytes::from(format!("event: error\ndata: {data}\n\n")));
                         break;
                     }
@@ -237,7 +245,8 @@ impl CopilotRequestHandler for Handler {
     ) -> Result<CopilotHttpResponse, CopilotRequestError> {
         let url = Url::parse(&request.url)
             .map_err(|_| CopilotRequestError::message("Copilot 模型地址无效"))?;
-        let result = if native(&url) && request.method == "POST" && url.path() == "/model/fusion" {
+        let routing = native(&url) && request.method == "POST" && url.path() == "/model/fusion";
+        let result = if routing {
             let selected = ctx
                 .session_id
                 .as_deref()
@@ -267,10 +276,18 @@ impl CopilotRequestHandler for Handler {
         };
         Ok(result.unwrap_or_else(|e| {
             let message = e.to_string();
-            self.fusion.stop(ctx, &message);
+            // 路由未核准时必须整轮停止。单次推理失败由 Runtime 决定后续阶段。
+            if routing {
+                self.fusion.stop(ctx, &message);
+            }
             self.router.note_failure(&message);
-            let error = json!({"error":{"type":"invalid_request_error","message":message}});
-            json_response(400, Bytes::from(error.to_string()))
+            let (status, kind) = match upstream_status(&e) {
+                Some(504) => (504, "upstream_timeout"),
+                Some(status) => (status, "upstream_error"),
+                None => (400, "invalid_request_error"),
+            };
+            let error = json!({"error":{"type":kind,"message":message}});
+            json_response(status, Bytes::from(error.to_string()))
         }))
     }
 

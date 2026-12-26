@@ -32,7 +32,7 @@ fn metadata() -> Value {
             "supported_endpoints":[if gpt {"/responses"} else {"/v1/messages"}],
             "capabilities":{"type":"chat","family":id,"tokenizer":"o200k_base",
                 "limits":{"max_context_window_tokens":window,"max_prompt_tokens":prompt,"max_output_tokens":16000},
-                "supports":{"streaming":true,"tool_calls":true,"reasoning_effort":["medium","high"]}}
+                "supports":{"streaming":true,"tool_calls":true,"vision":true,"reasoning_effort":["medium","high"]}}
         })
     });
     json!({"models":{"data":rows},"auto":{"default_tier":"balance","tiers":[
@@ -101,10 +101,10 @@ impl CopilotRequestHandler for Replay {
                         "steps":[{"role":"generation","model_id":REPAIR,"reasoning_effort":"high"}],
                         "session":{"token":"offline-max","expires_at":0}
                     }),
-                    _ => cascade(if raw["prompt"] == "unsupported" {
-                        "claude-test"
-                    } else {
-                        REPAIR
+                    _ => cascade(match raw["prompt"].as_str() {
+                        Some("unsupported") => "claude-test",
+                        Some("Check another example.") => DRAFT,
+                        _ => REPAIR,
                     }),
                 };
                 self.routes.lock().push(raw);
@@ -188,12 +188,21 @@ async fn send_turn(
     session: &copilot_sdk::session::Session,
     prompt: &str,
 ) -> Result<(String, Value)> {
+    send_message(session, MessageOptions::new(prompt), None).await
+}
+
+async fn send_message(
+    session: &copilot_sdk::session::Session,
+    message: MessageOptions,
+    degraded: Option<&str>,
+) -> Result<(String, Value)> {
     let mut rx = session.subscribe();
     let response = session
-        .send_and_wait(MessageOptions::new(prompt).with_wait_timeout(Duration::from_secs(200)))
+        .send_and_wait(message.with_wait_timeout(Duration::from_secs(200)))
         .await;
     let mut completed = None;
     let mut resolved = None;
+    let mut repair_warning = false;
     loop {
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await??;
         let v = event.data;
@@ -216,10 +225,19 @@ async fn send_turn(
                 v["phaseKind"], v["model"], v["status"], v["verdict"]
             ),
             "session.fusion_completed" => {
+                let outcome = if degraded.is_some() {
+                    "degraded"
+                } else {
+                    "completed"
+                };
                 ensure!(
                     resolved.as_ref() == Some(&v["fusionId"])
-                        && v["outcome"] == "completed"
-                        && v["degradedReason"].is_null()
+                        && v["outcome"] == outcome
+                        && v["degradedReason"] == json!(degraded),
+                    "outcome={} reason={} requests={}",
+                    v["outcome"],
+                    v["degradedReason"],
+                    v["requestCount"]
                 );
                 eprintln!(
                     "completed model={} requests={} input={} output={}",
@@ -238,6 +256,9 @@ async fn send_turn(
                     .as_str()
                     .is_some_and(|s| s.starts_with("Hydra · ")) =>
             {
+                repair_warning |= v["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Runtime 已交由"));
                 eprintln!("{}", v["message"])
             }
             "tool.execution_start" => anyhow::bail!("意外的工具调用"),
@@ -249,6 +270,10 @@ async fn send_turn(
         .and_then(|e| e.typed_data::<AssistantMessageData>())
         .context("缺少回答")?
         .content;
+    ensure!(
+        repair_warning == degraded.is_some(),
+        "修复提示与完成状态不符"
+    );
     Ok((text, completed.context("缺少 Fusion 完成事件")?))
 }
 
@@ -312,7 +337,7 @@ async fn native_fusion_replay() -> Result<()> {
         .spawn()?;
     let (host, pipe) = duplex(65536);
     let (input, output) = io::split(pipe);
-    let (mut handler, fake) = fixture(18)?;
+    let (mut handler, fake) = fixture(27)?;
     handler.models = Catalog(models_fixture()?.into());
     handler.picker = Arc::new(picker::Picker::persistent(cwd.path().join("picker")));
     let replay = Arc::new(Replay::default());
@@ -379,9 +404,10 @@ async fn native_fusion_replay() -> Result<()> {
         }
         speed_round_trip(&client, cwd.path(), &fake, &replay).await?;
         compact_on_switch(&client, cwd.path(), &fake).await?;
+        review_with_tools(&client, cwd.path(), &fake, &replay).await?;
         Ok::<_, anyhow::Error>(())
     };
-    let result = tokio::time::timeout(Duration::from_secs(55), test).await;
+    let result = tokio::time::timeout(Duration::from_secs(100), test).await;
     eprintln!(
         "模拟路由 {}，模拟推理 {}，其他 {:?}",
         replay.routes.lock().len(),
@@ -397,6 +423,113 @@ async fn native_fusion_replay() -> Result<()> {
         replay.unexpected.lock()
     );
     result?
+}
+
+async fn review_with_tools(
+    client: &Client,
+    cwd: &Path,
+    fake: &Fake,
+    replay: &Replay,
+) -> Result<()> {
+    let mut permissions = crate::permission::Terminal::new(cwd.canonicalize()?, true);
+    permissions.interactive = false;
+    let session = client
+        .create_session(
+            CreateSessionOptions::default()
+                .with_model("hydra-gpt-fusion")
+                .with_inference(|i| i.with_reasoning_effort("high"))
+                .with_working_directory(cwd)
+                .with_enable_config_discovery(false)
+                .with_tools(|t| t.with_available_tools(["view"]))
+                .with_permissions(|p| p.with_on_request(Arc::new(permissions)))
+                .with_github(|g| g.with_telemetry_enabled(false)),
+        )
+        .await?;
+    let file = cwd.join("bounds.txt");
+    std::fs::write(&file, "HYDRA_BOUNDS_EXAMPLE")?;
+    let other = cwd.join("examples.txt");
+    std::fs::write(&other, "HYDRA_NAN_EXAMPLE")?;
+    let start = fake.log.lock().len();
+    fake.next([
+        Answer::Text("draft-with-image"),
+        Answer::View(file.display().to_string()),
+        Answer::View(other.display().to_string()),
+        Answer::Text(r#"{"score":5,"rationale":"Accepted."}"#),
+    ]);
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let image = copilot_sdk::Attachment::Blob {
+        data: png.into(),
+        mime_type: "image/png".into(),
+        display_name: Some("pixel.png".into()),
+    };
+    let (text, done) = send_message(
+        &session,
+        MessageOptions::new(TASK).with_attachments(vec![image]),
+        None,
+    )
+    .await?;
+    assert_eq!(text, "draft-with-image");
+    assert_eq!(done["requestCount"], 4);
+    assert!(
+        !replay
+            .routes
+            .lock()
+            .last()
+            .unwrap()
+            .to_string()
+            .contains(png)
+    );
+    {
+        let log = fake.log.lock();
+        let sent = &log[start..];
+        assert_eq!(sent.len(), 4);
+        assert!(
+            sent[0]["input"]
+                .to_string()
+                .contains(&format!("data:image/png;base64,{png}"))
+        );
+        assert!(sent[1..].iter().all(|req| req["model"] == JUDGE));
+        assert!(
+            sent[2]["input"]
+                .to_string()
+                .contains("HYDRA_BOUNDS_EXAMPLE")
+        );
+        assert!(sent[3]["input"].to_string().contains("HYDRA_NAN_EXAMPLE"));
+    }
+    let start = fake.log.lock().len();
+    fake.next([
+        Answer::Text("draft-before-break"),
+        Answer::Broken,
+        Answer::Text("repair-after-break"),
+    ]);
+    let (text, done) = send_message(
+        &session,
+        MessageOptions::new("Check the draft again."),
+        Some("judge_call_failed"),
+    )
+    .await?;
+    assert_eq!(text, "repair-after-break");
+    assert_eq!(done["finalSourceModel"], REPAIR);
+    assert_eq!(done["requestCount"], 2);
+    fake.next([Answer::Broken, Answer::Text("repair-after-primary")]);
+    let (text, done) = send_message(
+        &session,
+        MessageOptions::new("Check another example."),
+        Some("primary_call_failed"),
+    )
+    .await?;
+    assert_eq!(text, "repair-after-primary");
+    assert_eq!(done["finalSourceModel"], DRAFT);
+    assert_eq!(done["requestCount"], 1);
+    let log = fake.log.lock();
+    let sent = &log[start..];
+    assert_eq!(
+        sent.iter()
+            .map(|v| v["model"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [DRAFT, JUDGE, REPAIR, DRAFT, DRAFT]
+    );
+    Ok(())
 }
 
 async fn compact_on_switch(client: &Client, cwd: &Path, fake: &Fake) -> Result<()> {
@@ -499,6 +632,10 @@ async fn speed_round_trip(client: &Client, cwd: &Path, fake: &Fake, replay: &Rep
         .find(|m| m.id == fast)
         .context("全局目录没有 Fusion 速度配对")?;
     assert_eq!(
+        serde_json::to_value(entry)?["capabilities"]["supports"]["vision"],
+        true
+    );
+    assert_eq!(
         entry.supported_reasoning_efforts.as_ref().unwrap(),
         &["high", "max"]
     );
@@ -520,7 +657,11 @@ async fn speed_round_trip(client: &Client, cwd: &Path, fake: &Fake, replay: &Rep
         .await?;
     let sid = session.id().clone();
     let list = session.rpc().model().list().await?;
-    assert!(list.list.iter().any(|m| m["id"] == fast));
+    assert!(
+        list.list
+            .iter()
+            .any(|m| m["id"] == fast && m["capabilities"]["supports"]["vision"] == true)
+    );
     let current = session.rpc().model().get_current().await?;
     assert_eq!(current.model_id.as_deref(), Some(fast));
     assert_eq!(current.reasoning_effort.as_deref(), Some("high"));

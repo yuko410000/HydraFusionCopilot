@@ -8,7 +8,8 @@ use serde_json::Value;
 pub(super) async fn read(reply: &mut CopilotHttpResponse) -> Result<Value> {
     let mut data = Vec::new();
     while let Some(chunk) = reply.body.next().await {
-        let chunk = chunk.map_err(|_| anyhow::anyhow!("Fusion 方案未完整返回"))?;
+        let chunk =
+            chunk.map_err(|_| crate::router::upstream_error(502, "Fusion 方案未完整返回"))?;
         ensure!(
             data.len().saturating_add(chunk.len()) <= 512 * 1024,
             "Fusion 方案过大"

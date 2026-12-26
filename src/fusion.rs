@@ -19,7 +19,7 @@ use std::time::Duration;
 #[cfg(feature = "fusion-preview")]
 use tokio::sync::watch;
 mod native;
-pub(crate) use native::NativeFusion;
+pub(crate) use native::{FusionNotice, NativeFusion};
 mod plan;
 #[cfg(feature = "fusion-preview")]
 mod review;
@@ -213,8 +213,9 @@ struct Progress {
     primary: String,
     roles: HashMap<String, HashSet<String>>,
     active: HashMap<String, (String, String)>,
-    seen: HashSet<String>,
-    admitted: HashSet<String>,
+    seen: HashSet<(String, [u8; 32])>,
+    admitted: HashMap<String, usize>,
+    repair_handoff: Option<RepairHandoff>,
     completed: HashSet<(String, String)>,
     accepted: Option<bool>,
     final_model: Option<String>,
@@ -237,6 +238,12 @@ struct Progress {
     policy_denial: Option<String>,
     #[cfg(feature = "fusion-preview")]
     held: bool,
+}
+
+struct RepairHandoff {
+    target: String,
+    failed: String,
+    unreported: usize,
 }
 
 /// Only expose catalog IDs or a short, validated model name in status text.
@@ -732,10 +739,7 @@ impl SessionRoute {
         ensure!(!self.manual_compaction, "手动压缩不允许普通推理");
         let profile = self.profile(raw)?;
         let model = profile.selected.model.as_str();
-        let key = format!(
-            "{invocation}/{}",
-            digest(serde_json::to_vec(&raw["input"])?)
-        );
+        let input = crate::wire::hash(&raw["input"]);
         if self.state.borrow().seen.is_empty() {
             if let Some(r) = &self.resume {
                 ensure!(
@@ -758,7 +762,7 @@ impl SessionRoute {
                     if self.require_review && s.pattern == "single" {
                         result = Err(anyhow::anyhow!("多模型复核不允许执行 Single"));
                     } else if !self.is_upgrade() || s.rpc_confirmed || s.stopped.is_some() {
-                        result = s.claim(model, &key);
+                        result = s.claim(model, invocation, input);
                     }
                     false
                 });
@@ -815,6 +819,41 @@ impl SessionRoute {
 }
 
 impl Progress {
+    fn handoff(&mut self, v: &Value, target: &str) -> Result<()> {
+        let phase = v["phaseId"].as_str().context("缺少失败阶段标识")?;
+        let (role, model) = self.active.get(phase).context("未匹配到失败阶段")?;
+        ensure!(
+            self.pattern == "cascade"
+                && self.unavailable.is_none()
+                && self.repair_handoff.is_none()
+                && self.roles.contains_key("repair")
+                && !target.is_empty()
+                && target != phase
+                && v["status"] == "failed"
+                && v["reason"] == "model_call"
+                && matches!(role.as_str(), "primary" | "judge")
+                && v["phaseKind"] == *role
+                && v["model"] == *model,
+            "Fusion 失败阶段与修复方案不符"
+        );
+        // 最后一次请求可能在产生用量前断流。它仍占用本地预算和去重键。
+        let reported = v["usage"]["requestCount"]
+            .as_u64()
+            .context("缺少失败阶段用量")?;
+        let count = self.admitted.get(phase).context("失败阶段未提交推理")?;
+        let unreported = count
+            .checked_sub(usize::try_from(reported)?)
+            .filter(|n| *n <= 1)
+            .context("Fusion 失败阶段请求数不符")?;
+        self.repair_handoff = Some(RepairHandoff {
+            target: target.into(),
+            failed: role.clone(),
+            unreported,
+        });
+        self.active.remove(phase);
+        Ok(())
+    }
+
     fn add(&mut self, role: &str, id: &Value) -> Result<()> {
         let name = model_id(id).context("Fusion 方案缺少模型标识")?;
         self.roles
@@ -895,23 +934,34 @@ impl Progress {
             "assistant.fusion_phase_started" => {
                 let role = v["phaseKind"].as_str().unwrap_or_default();
                 let model = model_id(&v["model"]).context("Fusion 阶段缺少模型")?;
-                ensure!(
-                    self.roles.get(role).is_some_and(|r| r.contains(model)),
-                    "Fusion 阶段和方案不符"
-                );
-                match role {
-                    "judge" => ensure!(self.done("primary", &self.primary), "Fusion 初稿未完成"),
-                    "repair" => ensure!(self.accepted == Some(false), "未确认 Fusion 要求修复"),
-                    "critic" => ensure!(self.done("draft", &self.primary), "Fusion 初稿未完成"),
-                    "revision" => ensure!(self.reviewed(), "Fusion 审查未完成"),
-                    _ => (),
-                }
                 let phase = v["phaseId"]
                     .as_str()
                     .filter(|p| !p.is_empty())
                     .context("缺少 Fusion 阶段标识")?;
                 ensure!(
-                    !self.active.contains_key(phase) && !self.done(role, model),
+                    self.roles.get(role).is_some_and(|r| r.contains(model)),
+                    "Fusion 阶段和方案不符"
+                );
+                if let Some(handoff) = &self.repair_handoff {
+                    ensure!(
+                        role == "repair" && phase == handoff.target,
+                        "Fusion 修复阶段与交接不符"
+                    );
+                } else {
+                    match role {
+                        "judge" => {
+                            ensure!(self.done("primary", &self.primary), "Fusion 初稿未完成")
+                        }
+                        "repair" => ensure!(self.accepted == Some(false), "未确认 Fusion 要求修复"),
+                        "critic" => ensure!(self.done("draft", &self.primary), "Fusion 初稿未完成"),
+                        "revision" => ensure!(self.reviewed(), "Fusion 审查未完成"),
+                        _ => (),
+                    }
+                }
+                ensure!(
+                    !self.active.contains_key(phase)
+                        && !self.admitted.contains_key(phase)
+                        && !self.done(role, model),
                     "重复的 Fusion 阶段"
                 );
                 self.active
@@ -953,6 +1003,11 @@ impl Progress {
                     self.repair_ack = true;
                     anyhow::bail!("Fusion 需要的修复模型 {id} 不可用")
                 }
+                // Cascade 可把失败的起草或审查交给方案中的修复模型；不是审查通过或拒绝。
+                if let Some(target) = v["degradedToPhaseId"].as_str() {
+                    self.handoff(v, target)?;
+                    return Ok(None);
+                }
                 anyhow::bail!(
                     "Fusion 的{}阶段失败",
                     phase_title(v["phaseKind"].as_str().unwrap_or_default())
@@ -968,7 +1023,7 @@ impl Progress {
                     v["model"] == model
                         && v["phaseKind"] == role
                         && v["status"] == "succeeded"
-                        && self.admitted.contains(phase),
+                        && self.admitted.contains_key(phase),
                     "未确认 Fusion 阶段成功"
                 );
                 if role == "judge" {
@@ -1020,7 +1075,8 @@ impl Progress {
                 }
                 let last = model_id(&v["finalSourceModel"]).context("Fusion 缺少最终来源模型")?;
                 let confirmed = match self.pattern.as_str() {
-                    "single" => self.admitted.contains("single") && last == self.primary,
+                    "single" => self.admitted.contains_key("single") && last == self.primary,
+                    "cascade" if self.repair_handoff.is_some() => self.done("repair", last),
                     "cascade" => {
                         self.done("primary", &self.primary)
                             && match self.accepted {
@@ -1034,13 +1090,26 @@ impl Progress {
                     }
                     _ => false,
                 };
+                let requests = if let Some(h) = &self.repair_handoff {
+                    ensure!(
+                        v["outcome"] == "degraded"
+                            && v["degradedReason"] == format!("{}_call_failed", h.failed)
+                            && v["finalSourcePhaseId"] == h.target,
+                        "Fusion 最终结果与修复交接不符"
+                    );
+                    self.seen.len() - h.unreported
+                } else {
+                    ensure!(
+                        v["outcome"] == "completed" && v["degradedReason"].is_null(),
+                        "Fusion 未按原生方案完整完成，已拒绝降级结果"
+                    );
+                    self.seen.len()
+                };
                 ensure!(
                     self.final_model.is_none()
                         && confirmed
                         && self.unavailable.is_none()
-                        && v["outcome"] == "completed"
-                        && v["degradedReason"].is_null()
-                        && v["requestCount"].as_u64() == Some(self.seen.len() as u64)
+                        && v["requestCount"].as_u64() == Some(requests as u64)
                         && (v["pattern"].is_null() || v["pattern"] == self.pattern)
                         && (self.pattern == "single" || self.active.is_empty()),
                     "Fusion 未按原生方案完整完成，已拒绝降级结果"
@@ -1048,8 +1117,7 @@ impl Progress {
                 self.final_model = Some(last.to_owned());
                 return Ok(Some(format!(
                     "Fusion · {} · {last} · {} 次请求",
-                    self.pattern,
-                    self.seen.len()
+                    self.pattern, requests
                 )));
             }
             _ => (),
@@ -1064,7 +1132,7 @@ impl Progress {
             .get("critic")
             .is_some_and(|names| !names.is_empty() && names.iter().all(|m| self.done("critic", m)))
     }
-    fn claim(&mut self, model: &str, key: &str) -> Result<Option<String>> {
+    fn claim(&mut self, model: &str, invocation: &str, input: [u8; 32]) -> Result<Option<String>> {
         if let Some(err) = &self.stopped {
             anyhow::bail!("{err}")
         }
@@ -1072,18 +1140,18 @@ impl Progress {
             self.unavailable.is_none(),
             "已阻止不可用阶段后的普通模型回退"
         );
-        ensure!(
-            self.final_model.is_none() && !self.seen.contains(key),
-            "已拦截重复的 Fusion 推理"
-        );
+        ensure!(self.final_model.is_none(), "Fusion 已结束");
         let Some((phase, (role, _))) = self.active.iter().find(|(_, (_, m))| m == model) else {
             return Ok(None);
         };
-        if matches!(role.as_str(), "judge" | "critic") {
-            ensure!(!self.admitted.contains(phase), "重复的 Fusion 审查");
-        }
-        self.admitted.insert(phase.clone());
-        self.seen.insert(key.to_owned());
+        // 审查阶段可以多轮调用工具；仅改调用 ID 而没有新输入仍是重复请求。
+        let scope = if matches!(role.as_str(), "judge" | "critic") {
+            format!("review/{phase}")
+        } else {
+            format!("call/{invocation}")
+        };
+        ensure!(self.seen.insert((scope, input)), "已拦截重复的 Fusion 推理");
+        *self.admitted.entry(phase.clone()).or_default() += 1;
         Ok(Some(role.clone()))
     }
 }

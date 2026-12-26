@@ -26,6 +26,25 @@ pub type StreamBody = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
 #[error("{0}")]
 pub(crate) struct StreamInterrupted(String);
 
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct UpstreamError {
+    status: u16,
+    message: String,
+}
+
+pub(crate) fn upstream_error(status: u16, message: impl Into<String>) -> anyhow::Error {
+    UpstreamError {
+        status,
+        message: message.into(),
+    }
+    .into()
+}
+
+pub(crate) fn upstream_status(error: &anyhow::Error) -> Option<u16> {
+    error.downcast_ref::<UpstreamError>().map(|e| e.status)
+}
+
 #[async_trait]
 pub trait Inference: Send + Sync + 'static {
     async fn open(&self, request: Value) -> Result<StreamBody>;
@@ -198,7 +217,10 @@ impl Download {
         };
         let mut data = next
             .unwrap_or_else(|| Err(anyhow::anyhow!("流提前结束，未收到 response.completed")))
-            .map_err(|e| StreamInterrupted(format!("{e} · {}", self.monitor.interruption())))?;
+            .map_err(|e| {
+                let detail = format!("{e} · {}", self.monitor.interruption());
+                e.context(StreamInterrupted(detail))
+            })?;
         ensure!(
             data.len() <= 32 * 1024 * 1024
                 && self.monitor.report.bytes + data.len() as u64 <= 128 * 1024 * 1024,

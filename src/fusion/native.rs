@@ -1,6 +1,6 @@
 //! VS Code 拥有会话。按 Runtime 的请求和事件关联每一轮，不发起接续或改档。
 use super::{Progress, model_id, plan};
-use crate::{catalog::Model, wire::digest};
+use crate::{catalog::Model, router::upstream_error, wire};
 use anyhow::{Context, Result, ensure};
 use copilot_sdk::{
     Client, CopilotHttpRequest, CopilotHttpResponse, CopilotRequestContext, CopilotRequestError,
@@ -18,6 +18,11 @@ use tokio::sync::watch;
 pub(crate) struct NativeFusion {
     pub sdk: Weak<Client>,
     turns: Mutex<HashMap<String, watch::Sender<Turn>>>,
+}
+
+pub(crate) enum FusionNotice {
+    Error(String),
+    Warning(String),
 }
 
 #[derive(Default)]
@@ -120,7 +125,8 @@ impl Turn {
     fn claim(
         &mut self,
         model: &str,
-        key: &str,
+        invocation: &str,
+        input: [u8; 32],
         compaction: bool,
         raw: &Value,
     ) -> Result<Option<String>> {
@@ -136,7 +142,7 @@ impl Turn {
             super::check_compaction_tools(raw)?;
             return Ok(Some("compaction".into()));
         }
-        self.progress.claim(model, key)
+        self.progress.claim(model, invocation, input)
     }
 }
 
@@ -201,12 +207,12 @@ impl NativeFusion {
             sdk.call("session.model.list", Some(json!({"sessionId":session}))),
         )
         .await
-        .context("读取 Fusion 会话目录超时")??;
+        .map_err(|_| upstream_error(504, "读取 Fusion 会话目录超时"))??;
         let allowed = candidates(&list, tier, models)?;
         ensure!(!ctx.cancel.is_cancelled(), "Fusion 已取消");
         let mut response = forward(request)
             .await
-            .map_err(|_| anyhow::anyhow!("无法连接 GitHub Fusion 路由"))?;
+            .map_err(|_| upstream_error(502, "无法连接 GitHub Fusion 路由"))?;
         if response.status != 200 {
             turn.send_modify(|t| {
                 t.progress.stopped = Some(format!(
@@ -227,19 +233,25 @@ impl NativeFusion {
         self.turns.lock().remove(session);
     }
 
-    pub fn observe(&self, session: &str, kind: &str, data: &Value) -> Option<String> {
+    pub fn observe(&self, session: &str, kind: &str, data: &Value) -> Option<FusionNotice> {
         match kind {
             "session.idle" => {
                 let turn = self.turns.lock().remove(session)?;
                 let t = turn.borrow();
                 if data["aborted"] != true && !t.reported_error {
                     if let Some(e) = &t.progress.stopped {
-                        return Some(e.clone());
+                        return Some(FusionNotice::Error(e.clone()));
                     }
-                    if t.progress.final_model.is_none() {
-                        return Some(
+                    let Some(model) = &t.progress.final_model else {
+                        return Some(FusionNotice::Error(
                             "未确认原生 Fusion 完成交付，不能将中间结果当作最终回答".into(),
-                        );
+                        ));
+                    };
+                    if let Some(h) = &t.progress.repair_handoff {
+                        return Some(FusionNotice::Warning(format!(
+                            "Hydra · Fusion {}阶段失败，Runtime 已交由 {model} 修复并返回结果。",
+                            super::phase_title(&h.failed)
+                        )));
                     }
                 }
             }
@@ -308,14 +320,14 @@ impl NativeFusion {
             ctx.parent_agent_id.is_none(),
             "Fusion 无法确认子代理所属阶段"
         );
-        let key = format!("{logical}/{}", digest(serde_json::to_vec(&raw["input"])?));
+        let input = wire::hash(&raw["input"]);
         let compaction = ctx.interaction_type.as_deref() == Some("conversation-compaction");
         let mut updates = turn.subscribe();
         tokio::time::timeout(Duration::from_secs(4), async {
             loop {
                 let mut claim = Ok(None);
                 turn.send_if_modified(|t| {
-                    claim = t.claim(model, &key, compaction, raw);
+                    claim = t.claim(model, logical, input, compaction, raw);
                     false
                 });
                 if let Some(role) = claim? {
@@ -334,6 +346,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_accepts_tool_results_but_not_replayed_input() -> Result<()> {
+        for (pattern, draft, review) in [
+            ("cascade", "primary", "judge"),
+            ("critique", "draft", "critic"),
+        ] {
+            let mut turn = Turn::default();
+            turn.accept(
+                &json!({"fusion_pattern":pattern,"steps":[
+                    {"role":"draft","model_id":"gpt-solver"},
+                    {"role":review,"model_id":"gpt-review"}
+                ]}),
+                HashSet::from(["gpt-solver".into(), "gpt-review".into()]),
+            )?;
+            turn.observe("session.fusion_resolved", &json!({
+                "fusionId":"f","routeSource":"capi_plan","pattern":pattern,
+                "primaryModel":"gpt-solver","judgeModel":"gpt-review","secondaryModel":"gpt-review"
+            }))?;
+            let stage = json!({"fusionId":"f","phaseId":"a","phaseKind":draft,
+                "model":"gpt-solver","status":"succeeded"});
+            turn.observe("assistant.fusion_phase_started", &stage)?;
+            let mut input = json!([{"role":"user","content":"check"}]);
+            turn.progress
+                .claim("gpt-solver", "solve", wire::hash(&input))?;
+            turn.observe("assistant.fusion_phase_completed", &stage)?;
+            let stage = json!({"fusionId":"f","phaseId":"b","phaseKind":review,
+                "model":"gpt-review","status":"succeeded","verdict":"accept"});
+            turn.observe("assistant.fusion_phase_started", &stage)?;
+            for round in 0..4 {
+                let hash = wire::hash(&input);
+                assert_eq!(
+                    turn.progress
+                        .claim("gpt-review", "review", hash)?
+                        .as_deref(),
+                    Some(review)
+                );
+                for invocation in ["review", "another-id"] {
+                    assert!(turn.progress.claim("gpt-review", invocation, hash).is_err());
+                }
+                input.as_array_mut().unwrap().push(json!({
+                    "type":"function_call_output","call_id":format!("read-{round}"),"output":"result"
+                }));
+            }
+            turn.observe("assistant.fusion_phase_completed", &stage)?;
+            assert_eq!(turn.progress.seen.len(), 5);
+            assert!(turn.progress.done(review, "gpt-review"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_phase_only_allows_the_planned_repair_and_its_receipt() -> Result<()> {
+        let mut progress = Progress {
+            routed: true,
+            ..Default::default()
+        };
+        progress.observe(
+            "session.fusion_resolved",
+            &json!({
+                "fusionId":"f","routeSource":"capi_plan","pattern":"cascade",
+                "primaryModel":"gpt-a","judgeModel":"gpt-b","repairModel":"gpt-a"
+            }),
+        )?;
+        let failure = json!({"fusionId":"f","phaseId":"p","phaseKind":"primary","model":"gpt-a",
+            "status":"failed","reason":"model_call","usage":{"requestCount":0},"degradedToPhaseId":"r"});
+        progress.observe("assistant.fusion_phase_started", &failure)?;
+        progress.claim("gpt-a", "draft", wire::hash(&json!("task")))?;
+        progress.observe("assistant.fusion_phase_failed", &failure)?;
+        assert!(
+            progress
+                .claim("gpt-a", "draft", wire::hash(&json!("task")))?
+                .is_none()
+        );
+        let mut repair = json!({"fusionId":"f","phaseId":"other","phaseKind":"repair",
+            "model":"gpt-a","status":"succeeded"});
+        assert!(
+            progress
+                .observe("assistant.fusion_phase_started", &repair)
+                .is_err()
+        );
+        repair["phaseId"] = "r".into();
+        progress.observe("assistant.fusion_phase_started", &repair)?;
+        progress.claim("gpt-a", "repair", wire::hash(&json!("fix")))?;
+        progress.observe("assistant.fusion_phase_completed", &repair)?;
+        let done = json!({"fusionId":"f","pattern":"cascade","requestCount":1,"outcome":"degraded",
+            "degradedReason":"primary_call_failed","finalSourceModel":"gpt-a","finalSourcePhaseId":"r"});
+        for (key, value) in [
+            ("degradedReason", json!("ordinary_fallback")),
+            ("finalSourcePhaseId", json!("p")),
+            ("requestCount", json!(2)),
+            ("finalSourceModel", json!("gpt-b")),
+        ] {
+            let mut altered = done.clone();
+            altered[key] = value;
+            assert!(
+                progress
+                    .observe("session.fusion_completed", &altered)
+                    .is_err()
+            );
+            assert!(progress.final_model.is_none());
+        }
+        progress.observe("session.fusion_completed", &done)?;
+        assert_eq!(progress.final_model.as_deref(), Some("gpt-a"));
+        Ok(())
+    }
+
+    #[test]
     fn compaction_requires_a_resolved_plan_and_disabled_tools() -> Result<()> {
         let mut turn = Turn::default();
         turn.accept(
@@ -341,13 +459,21 @@ mod tests {
             HashSet::from(["gpt-test".into()]),
         )?;
         let mut raw = json!({"tools":[{"type":"function","name":"view"}],"tool_choice":"none"});
-        assert!(turn.claim("gpt-test", "summary", true, &raw).is_err());
+        let input = wire::hash(&raw["input"]);
+        assert!(
+            turn.claim("gpt-test", "summary", input, true, &raw)
+                .is_err()
+        );
         turn.observe("session.fusion_resolved", &json!({
             "fusionId":"f","routeSource":"capi_plan","pattern":"single","primaryModel":"gpt-test"
         }))?;
-        assert!(turn.claim("gpt-other", "summary", true, &raw).is_err());
+        assert!(
+            turn.claim("gpt-other", "summary", input, true, &raw)
+                .is_err()
+        );
         assert_eq!(
-            turn.claim("gpt-test", "summary", true, &raw)?.as_deref(),
+            turn.claim("gpt-test", "summary", input, true, &raw)?
+                .as_deref(),
             Some("compaction")
         );
         for choice in [
@@ -357,7 +483,10 @@ mod tests {
             json!({"type":"function","name":"view"}),
         ] {
             raw["tool_choice"] = choice;
-            assert!(turn.claim("gpt-test", "summary", true, &raw).is_err());
+            assert!(
+                turn.claim("gpt-test", "summary", input, true, &raw)
+                    .is_err()
+            );
         }
         assert!(turn.progress.seen.is_empty());
         Ok(())

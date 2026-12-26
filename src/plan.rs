@@ -5,7 +5,7 @@ use crate::{
     auth::{Auth, RESOURCE},
     catalog::{Model, catalog},
     metrics::failure,
-    router::{Inference, StreamBody},
+    router::{Inference, StreamBody, upstream_error},
 };
 use anyhow::{Result, anyhow, ensure};
 use async_trait::async_trait;
@@ -143,7 +143,7 @@ pub fn frames(stream: codex_client::ByteStream) -> StreamBody {
     Box::pin(async_stream::try_stream! {
         while let Some(result)=rx.recv().await{
             let data=result.map_err(|e|match e{
-                StreamError::Timeout=>anyhow!("ChatGPT 连续 180 秒未返回数据"),
+                StreamError::Timeout=>upstream_error(504,"ChatGPT 连续 180 秒未返回数据"),
                 StreamError::Stream(message) if message=="stream closed before completion" =>
                     anyhow!("ChatGPT 数据流提前结束，未收到 response.completed"),
                 StreamError::Stream(_)=>anyhow!("ChatGPT 流读取失败，未收到 response.completed"),
@@ -168,9 +168,11 @@ fn session_key(body: &Value) -> Result<&str> {
 fn translate(e: ApiError) -> anyhow::Error {
     match e {
         ApiError::Stream(message) if message.starts_with("idle timeout") => {
-            anyhow!("ChatGPT WebSocket 长时间无响应")
+            upstream_error(504, "ChatGPT WebSocket 长时间无响应")
         }
-        ApiError::Stream(_) => anyhow!("ChatGPT WebSocket 中断，未收到 response.completed"),
+        ApiError::Stream(_) => {
+            upstream_error(502, "ChatGPT WebSocket 中断，未收到 response.completed")
+        }
         ApiError::Transport(e) => transport_error(e),
         ApiError::ContextWindowExceeded => {
             anyhow!("ChatGPT 上下文已满，请使用 /compact 或增大当前会话的窗口")
@@ -178,7 +180,9 @@ fn translate(e: ApiError) -> anyhow::Error {
         ApiError::QuotaExceeded | ApiError::SpendLimitExceeded(_) | ApiError::UsageNotIncluded => {
             anyhow!("ChatGPT 订阅用量受限，请检查应用和套餐额度")
         }
-        ApiError::Api { status, .. } => anyhow!("ChatGPT HTTP {}", status.as_u16()),
+        ApiError::Api { status, .. } => {
+            upstream_error(status.as_u16(), format!("ChatGPT HTTP {}", status.as_u16()))
+        }
         _ => anyhow!("ChatGPT 请求未完成，未自动重试"),
     }
 }
@@ -206,17 +210,37 @@ fn transport_error(e: TransportError) -> anyhow::Error {
                 })
                 .map(|s| format!(" · 请求 {s}"))
                 .unwrap_or_default();
-            anyhow!("{}{id}", failure(status.as_u16(), &detail))
+            upstream_error(
+                status.as_u16(),
+                format!("{}{id}", failure(status.as_u16(), &detail)),
+            )
         }
-        TransportError::Timeout => anyhow!("ChatGPT 请求超时，未自动重试"),
-        TransportError::ResponseTooLarge { .. } => anyhow!("ChatGPT 响应超出本地接收限制"),
-        _ => anyhow!("连接 ChatGPT 失败或流已中断，未自动重试"),
+        TransportError::Timeout => upstream_error(504, "ChatGPT 请求超时，未自动重试"),
+        TransportError::ResponseTooLarge { .. } => {
+            upstream_error(502, "ChatGPT 响应超出本地接收限制")
+        }
+        _ => upstream_error(502, "连接 ChatGPT 失败或流已中断，未自动重试"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transport_errors_keep_timeout_and_disconnect_distinct() {
+        use crate::router::upstream_status;
+        for (error, status) in [
+            (
+                ApiError::Stream("idle timeout waiting for websocket".into()),
+                504,
+            ),
+            (ApiError::Stream("connection closed".into()), 502),
+            (ApiError::Transport(TransportError::Timeout), 504),
+        ] {
+            assert_eq!(upstream_status(&translate(error)), Some(status));
+        }
+    }
+
     #[tokio::test]
     #[ignore = "uses an authorized subscription for the official Codex websocket handshake only"]
     async fn subscription_websocket_handshake() -> Result<()> {

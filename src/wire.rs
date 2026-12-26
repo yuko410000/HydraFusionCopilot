@@ -14,7 +14,7 @@ pub fn cache_key(account: &str, session: &str, branch: &str) -> String {
             .expect("strings"),
     )
 }
-fn hash(v: &Value) -> [u8; 32] {
+pub(crate) fn hash(v: &Value) -> [u8; 32] {
     let mut sha = Sha256::new();
     serde_json::to_writer(&mut sha, v).expect("hash writer");
     sha.finalize().into()

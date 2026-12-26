@@ -222,9 +222,17 @@ pub async fn probe_stage(
 }
 /// The native judge expects a non-streaming Responses envelope. Our
 /// subscription adapter emits one validated SSE event in each chunk.
-#[cfg(any(feature = "fusion-probe", feature = "fusion-preview"))]
+#[cfg(feature = "fusion-probe")]
 #[doc(hidden)]
-pub async fn complete_json(mut response: CopilotHttpResponse) -> Result<CopilotHttpResponse> {
+pub async fn complete_json(response: CopilotHttpResponse) -> Result<CopilotHttpResponse> {
+    buffered_json(response, false).await
+}
+
+#[cfg(any(feature = "fusion-probe", feature = "fusion-preview"))]
+async fn buffered_json(
+    mut response: CopilotHttpResponse,
+    review: bool,
+) -> Result<CopilotHttpResponse> {
     use futures::StreamExt;
     while let Some(frame) = response.body.next().await {
         let bytes = frame?;
@@ -242,14 +250,17 @@ pub async fn complete_json(mut response: CopilotHttpResponse) -> Result<CopilotH
         ensure!(
             event["type"] == "response.completed"
                 && result["status"] == "completed"
-                && result["output"].as_array().is_some_and(|items| items
-                    .iter()
-                    .any(|item| item["type"] == "message")
-                    && items.iter().all(|item| matches!(
-                        item["type"].as_str(),
-                        Some("message" | "reasoning")
-                    ))),
-            "Fusion 审查需要完整的文字结果，不能执行工具"
+                && result["error"].is_null()
+                && result["incomplete_details"].is_null()
+                && result["output"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| item["type"] != "reasoning")
+                        && items.iter().all(|item| match item["type"].as_str() {
+                            Some("message" | "reasoning") => true,
+                            Some("function_call" | "custom_tool_call") => review,
+                            _ => false,
+                        })
+                }),
+            "Fusion 返回的结果不完整或包含不允许的工具调用"
         );
         let message = bytes::Bytes::from(serde_json::to_vec(&result)?);
         let mut headers = http::HeaderMap::new();
@@ -544,11 +555,13 @@ impl CopilotRequestHandler for Adapter {
         }
         match active.start(&r, ctx).await {
             Ok((name, download, buffered)) => {
+                #[cfg(feature = "fusion-preview")]
+                let review = name.starts_with("review/");
                 let response =
                     Arc::clone(&active).respond(id.to_string(), name, download, r.cancel);
                 #[cfg(feature = "fusion-preview")]
                 if buffered {
-                    return match complete_json(response).await {
+                    return match buffered_json(response, review).await {
                         Ok(done) => Ok(done),
                         Err(e) => {
                             active.fail(e);

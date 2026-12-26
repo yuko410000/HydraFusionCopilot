@@ -13,6 +13,39 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 mod fusion;
 
 #[test]
+fn fusion_vision_requires_shared_support_in_both_catalogs() -> Result<()> {
+    for session in [false, true] {
+        let key = if session { "list" } else { "models" };
+        for (subscription, native) in [(true, true), (true, false), (false, true)] {
+            let mut models = models()?;
+            models[0].supports_fast = true;
+            models[1].vision = subscription;
+            let mut list = json!({
+                "auto":{"tiers":[{"fusionTier":"high","status":{"enabled":true}}]},
+                key:[
+                    {"id":"gpt-6.3-astra","capabilities":{"supports":{"vision":true}}},
+                    {"id":"gpt-test","capabilities":{"supports":{"vision":native}}}
+                ]
+            });
+            Catalog(models.into()).list(session, &mut list)?;
+            for id in [models::FUSION, "hydra-gpt-fusion-fast"] {
+                let row = list[key]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["id"] == id)
+                    .unwrap();
+                assert_eq!(
+                    row["capabilities"]["supports"]["vision"],
+                    subscription && native
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn speed_variants_require_account_support_and_keep_native_policy() -> Result<()> {
     let mut rows = json!({"models":[
         {"slug":"gpt-alpha","visibility":"list","service_tiers":[{"id":"priority"}]},
@@ -411,6 +444,36 @@ async fn disabled_search_does_not_hide_incompatible_history() -> Result<()> {
 }
 
 #[tokio::test]
+async fn timeout_is_not_a_protocol_error_even_after_streaming_starts() -> Result<()> {
+    struct Timeout;
+    #[async_trait::async_trait]
+    impl crate::router::Inference for Timeout {
+        async fn open(&self, _: Value) -> Result<crate::router::StreamBody> {
+            Ok(Box::pin(futures::stream::once(async {
+                Err(crate::router::upstream_error(
+                    504,
+                    "ChatGPT WebSocket 长时间无响应",
+                ))
+            })))
+        }
+    }
+    let router = Arc::new(Router::new("isolated", Some(Arc::new(Timeout)), 2));
+    let handler = Handler::new(Catalog(models()?.into()), router);
+    for streaming in [false, true] {
+        let raw = json!({"model":"gpt-test","input":"test","stream":streaming});
+        let response = request(&handler, &raw).await?;
+        assert_eq!(response.status, if streaming { 200 } else { 504 });
+        assert_eq!(response.headers["x-should-retry"], "false");
+        let data = body(response).await?;
+        assert!(data.contains("upstream_timeout") && data.contains("长时间无响应"));
+        assert_eq!(data.contains("event: error\n"), streaming);
+        assert!(!data.contains("response.completed"));
+    }
+    assert_eq!(handler.router.counts().0, 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn buffered_replies_recover_tools_but_never_commit_partial_output() -> Result<()> {
     let (handler, fake) = fixture(5)?;
     let mut raw = json!({"model":"gpt-test","input":"test"});
@@ -424,7 +487,7 @@ async fn buffered_replies_recover_tools_but_never_commit_partial_output() -> Res
     assert_eq!(result["output"][1]["input"], "patch");
     raw["stream"] = false.into();
     let broken = request(&handler, &raw).await?;
-    assert_eq!(broken.status, 400);
+    assert_eq!(broken.status, 502);
     assert_eq!(broken.headers["x-should-retry"], "false");
     raw["stream"] = true.into();
     let sse = body(request(&handler, &raw).await?).await?;
@@ -618,13 +681,19 @@ async fn native_speed_stdio() -> Result<()> {
                     && row["billing"]["tokenPrices"]["longContext"]["maxPromptTokens"] == 872000
             );
         }
+        let fast_row = serde_json::to_value(fast)?;
+        assert_eq!(
+            row["capabilities"]["supports"]["vision"],
+            fast_row["capabilities"]["supports"]["vision"]
+        );
         eprintln!(
-            "配对 {} / {} · {:?} · 窗口 {} / {}",
+            "配对 {} / {} · {:?} · 窗口 {} / {} · vision={}",
             base,
             fast.id,
             standard.supported_reasoning_efforts,
             row["billing"]["tokenPrices"]["maxPromptTokens"],
-            row["billing"]["tokenPrices"]["longContext"]["maxPromptTokens"]
+            row["billing"]["tokenPrices"]["longContext"]["maxPromptTokens"],
+            row["capabilities"]["supports"]["vision"]
         );
     }
     if mode == "speed-stdio-live" {

@@ -13,6 +13,8 @@
 | 看不到 Standard / Fast | 使用新版 `vscode setup` 刷新订阅目录，重启后展开具体 GPT 或 **HydraFusion · GPT**，不是原版 Fusion。旧快照、禁用型号、无 Fast 能力的订阅不会提供速度变体。需支持同厂商 `-fast` 配对的原生选择器。 |
 | 选择了 Fast 却提示实际为 Standard | 菜单记录偏好，不能强制服务端采用优先处理。以 Responses 完成事件为准。未确认时不会把速度提升作为成功条件，也不会为此重发。可主动选回 Standard。 |
 | 看不到 Fusion High / Max | 档位来自 Copilot 账号和会话策略。默认构建支持已开放的档位，不会解锁或伪造菜单项。普通 Auto / Standard 不等于 High。 |
+| HydraFusion · GPT 不能粘贴截图 | 升级后完全退出并重启 VS Code。Standard / Fast 共用图片能力；只有可选 GPT 在 Copilot 和订阅目录中均声明支持图片时才开启。若目录不一致，可直接选择支持图片的 GPT。 |
+| `502`、`504` 或流中断 | 连接失败或响应不完整通常返回 502，超时返回 504；已经开始输出的请求通过流内错误报告。先检查已有改动和网络状态。Hydra 不重发可能已计费的请求；若原生 Cascade 交由方案中的模型完成修复，会另行提示。 |
 | Fusion 方案超出订阅范围或已阻止回退 | 即使只有可选的修复、备用、追问或升级角色越界也会拒绝。检查 `vscode setup` 的订阅目录和 `--pool`。可主动另选可用档位或直接选 GPT；本地名单不能指定 GitHub 云端分工。 |
 | 仍看到 `Hydra-chatgpt` 或没有上下文菜单 | 确认已重载新版 Runtime，重新选择 Copilot 栏的型号。上下文切换需要原生目录和订阅都提供不同的上下文档位。 |
 | 同一个 GPT 出现两次 | 删除旧版手动添加的 HydraFusionCopilot 模型组及其密钥。其他自行配置的第三方组独立管理。 |
