@@ -5,15 +5,16 @@ $root = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).ProviderP
 $dist = Join-Path $root 'dist'
 $tgz = (Resolve-Path -LiteralPath $RuntimeArchive).ProviderPath
 $line = (Get-Content -Raw -LiteralPath (Join-Path $dist 'SHA256SUMS.txt')).Trim()
-if ($line -notmatch '^([a-f0-9]{64})  (HydraFusionCopilot-V[0-9]+\.[0-9]+\.[0-9]+-windows-x64\.zip)$') {
+if ($line -notmatch '^([a-f0-9]{64})  (HydraFusionCopilot-V([0-9]+\.[0-9]+\.[0-9]+)-windows-x64\.zip)$') {
     throw 'Invalid checksum file.'
 }
 $expected = $Matches[1]
 $zip = Join-Path $dist $Matches[2]
+$version = $Matches[3]
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {throw 'ZIP checksum mismatch.'}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$entries = @('LICENSE','README.md','THIRD_PARTY_NOTICES.md','THIRD_PARTY_LICENSES.txt',
-    'HydraFusionCopilot.exe','install-runtime.ps1','docs/COMPATIBILITY.md','docs/UPSTREAM.md','docs/FUSION-PROBE.md','docs/HydraFusionCopilot-V0.0.1.md')
+$entries = @('LICENSE','README.md','CHANGELOG.md','THIRD_PARTY_NOTICES.md','THIRD_PARTY_LICENSES.txt',
+    'HydraFusionCopilot.exe','install-runtime.ps1','docs/COMPATIBILITY.md','docs/UPSTREAM.md','docs/FUSION-PROBE.md','docs/HydraFusionCopilot.md',"docs/RELEASE-V$version.md")
 $file = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
     $actual = @($file.Entries | ForEach-Object {$_.FullName.Replace('\','/')})
@@ -50,6 +51,7 @@ try {
     foreach ($option in @('--help','--version','status')) {
         $result=& $exe $option
         if ($LASTEXITCODE -ne 0 -or !$result) {throw "Smoke test failed: $option"}
+        if ($option -eq '--version' -and $result -cne "HydraFusionCopilot $version") {throw 'Release version mismatch.'}
     }
     if (Test-Path -LiteralPath (Join-Path $stage 'state\accounts\account-default.bin')) {
         throw 'Unexpected pre-existing registration.'

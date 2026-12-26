@@ -1,10 +1,12 @@
 [package]
 name = "HydraFusionCopilot"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-description = "Native VS Code Copilot runtime with GPT inference on a ChatGPT plan"
+description = "Use a ChatGPT plan for GPT inference in VS Code Copilot and the Windows CLI"
+repository = "https://github.com/yuko410000/HydraFusionCopilot"
+readme = "README.md"
 publish = false
 
 [lib]

@@ -13,17 +13,47 @@ High 的 Astra 是首份方案的条件修复角色，不是备用或宿主重�
 
 选择 **Copilot Fusion → High / Max** 时，GitHub 负责路由。Hydra 不设置云端候选名单、不改写角色、不自动换档，原生方案、Runtime 补充目标和实际推理都必须符合当前会话和订阅的交集。未选档的新 `fusion` 会话优先 High；普通 Auto、显式档位和恢复的会话不被改写。
 
+**引导与轮次**：用 SDK 在 Judge 开始时发送 `DeliveryMode::Immediate`。Runtime 可以在第一轮完成后、会话空闲前为引导发起新路由。V0.0.2 在已确认交付且 `attemptId` 改变时开始下一轮，同一轮仍只允许一次路由。
+
+**原始方案越界**：如 Max 方案要求 Claude，Hydra 不执行该方案。仅在本次本地拒绝、零推理、路由尝试标识一致时接受 Runtime 的 `fallbackModel`，且它必须是双方都允许的 GPT。核对主会话的单个生成阶段及其请求数后，提示本轮未执行 Fusion 审查。不会因网络错误、无效步骤、未核准的 Runtime 补充目标或已开始的推理而启用该路径。
+
 **审查与修复**：Judge 和 Critic 可以在同一阶段多次调用工具、读取结果并继续推理。轮数由 Runtime 决定；同一审查阶段内输入摘要不变，即使换了调用 ID 也会拦截。每次新推理仍占用请求预算。
+
+**原生子代理**：离线回放让 Max · Single 的 Astra 同轮派发 5 个 `explore`，由 Runtime 选择 Luna。5 个任务均完成，主模型两次调用，最终回执共 7 次。子代理独立去重、隔离缓存，仍受订阅交集和进程预算约束。模拟子代理断流时，主模型可以处理失败并作答，回执只计两次主调用。另一次 Cascade 回放里，子代理成功后起草断流，起草阶段报告 2 次，Repair 交付后总计 3 次。失败的推理不退还本地预算。
 
 Cascade 起草或审查调用失败后，只接受 Runtime 明确指向原方案 Repair 的交接。核对失败阶段、目标阶段、实际模型、修复成功事件、最终来源和用量后，保留原生 `degraded` 回执并向用户提示。失败请求可能没有上游用量，但不会撤销去重或退还本地请求预算。普通回退、无关降级和部分输出不视为修复成功。
 
-本地回放使用已校验的 Runtime、模拟账号、模拟路由和模拟推理，覆盖审查通过、同会话追问后拒绝并修复、拒绝越界方案、Max 单模型以及阻止普通回退。另从启用工具的长上下文 GPT 会话切换到较小窗口的 Fusion High，核对原生 `model_switch` 压缩成功、起草模型收到摘要且仍能使用工具。摘要单独走 Standard，不计入 Fusion 阶段请求数：
+本地回放使用已校验的 Runtime、模拟账号、模拟路由和模拟推理，覆盖审查通过、同会话追问后拒绝并修复、审查期间引导、Max 单模型、越界后仅由指定 GPT 回答以及阻止无效方案回退。另从启用工具的长上下文 GPT 会话切换到较小窗口的 Fusion High，核对原生 `model_switch` 压缩成功、起草模型收到摘要且仍能使用工具。摘要单独走 Standard，不计入 Fusion 阶段请求数：
 
 ```powershell
 cargo test --locked --offline --lib native_fusion_replay -- --ignored --nocapture
 ```
 
-回放还会通过 SDK 附加合成 PNG，检查图片到达起草模型的 `input_image`、图片数据未进入路由请求。Judge 连续两次使用只读 `view`，每次都核对后续输入含对应文件内容；再分别模拟审查和起草断流，核对修复交接及提示。此测试不操作系统剪贴板，也不请求付费视觉推理。
+回放还检查中间没有 `session.idle` 的排队场景：保留队列中断 Single 或 Cascade 后由新尝试重新路由，以及 Fusion 完成后按已确认的延迟切换使用普通 GPT 或原生非 GPT 模型。多个切换排队时验证取消后一项不丢失前一项，取消未命中时仍按原顺序执行。普通中断清除尚未执行的 Fast 选择，`flushQueued=true` 保留排队项。
+
+`native_queue_drain_replay` 验证连续两次核销失败时不能越过同型号的早期未知项认领后来的 Fast。遇到首次匹配的普通型号出队事件时只追加一次只读查询，取得新鲜队列 ID 后才恢复匹配，不轮询或重发操作。连续移除消息的复核各自关联原操作，旧重读不覆盖新快照。
+
+`native_resume_order_replay` 分别暂停常驻恢复的型号查询和预算回执，确认同会话切换成功后旧恢复不会覆盖长窗口预算或 Standard 选择。切换被拒时仍补回原预算；其他会话的选择不改变该偏好。
+
+`native_auto_tier_replay` 核对 `switchAutoTier` 取消尚未生效的 Max，以及切回普通 Auto。若回执确认普通 Auto 已替代待切换的 Max，显示当前生效的 High，直到普通 Auto 激活。常驻重连时，待激活的普通 Auto 不覆盖当前 Fusion 速度偏好；激活失败仍保留原档位和速度。根会话确认切到 `balance`、`intelligence`、`efficiency` 或以显式 `autoTier: null` 复位后，才清除原 Fusion Fast。
+
+`native_selection_replay` 对照直接复位、通过 `switchTo(auto)` 复位、待激活时重选 Auto，以及移动普通消息和模型选择。回执中的 `pendingAutoTier: null` 表示默认复位尚未激活，不等于已切换。模型位置以移动成功后查询到的队列 ID 顺序为准，按 Runtime 回执与事件的到达顺序核销，避免旧快照重新启用已出队的 Fast。会话模型目录确认的原生 GPT 在 `getSelectionPolicy` 中也只保留订阅允许的思考档位，原生上下文策略和计费信息保持不变。
+
+`cargo test --locked --offline --lib --features fusion-preview preview_budget_replay -- --ignored --nocapture` 单独验证严格双档位首次推理被拒，以及普通 Fusion 原题未执行、重排绑定前额度耗尽的场景。仅对本轮标识、原题和事件边界均匹配的拒绝执行撤回；Single 的额外失败回执还须对应同一路由、同一模型和零次请求。后续显式发送时复核原生会话及路由历史，不重发被拒原题。
+
+同样的命令改用 `preview_replan_replay` 可验证接续消息已写入后被拒、严格模式换档预检失败和正常换档。原题与接续通知各自有唯一标识和内容摘要；只有相邻的两段失败记录都能核对为未执行，才从原题一次性撤回。
+
+`preview_switch_failure_replay` 验证已确认撤回后换档失败、换档前只读查询期间取消，以及 Single 首选不可用、自动升级后首次推理被本地拒绝。目录 RPC 明确拒绝时，只有核实原档位仍生效、无待切换且没有新派发，才保留原会话。自动升级由 `session.escalate` 产生，不能用普通消息的 `clientTurnId` 代替；必须核对派发消息 ID、升级目标、阶段交接、两段零调用回执和终止错误归属。事件不匹配时不截断历史。
+
+`preview_manual_rejection_replay` 验证成功首答之后的手动复审。只有升级前的 Single 成功回执与原邀约匹配，且父事件链连续、升级的两个阶段均未执行，才从 `session.escalated` 撤回复审尾段，保留原答案和工具结果。另对照首选不可用后自动接续 Solo 的场景：没有 Cascade 交接，必须分别确认原题和升级后的 Single 均为零请求，并核对相邻事件、预留目标、派发和错误归属后才撤回。`preview_review_offer_replay` 验证普通追问、压缩或复审在派发前取消或绑定被暂停时，不消耗原邀约；已派发的邀约不能重复使用。
+
+`preview_interrupted_history_replay` 核对普通重排接续通知在断流后的历史归属，以及 Single 完成工具调用但只返回进度文字或 `partial_answer` 时的显式继续。仅记已核对的接续提示摘要，不交付中间文字。
+
+`preview_switch_failure_replay` 也核对已加载的同一严格模式会话：白名单同步成功、首次派发和换档前，若只读 `model.list` 或 `getCurrent` RPC 明确拒绝，保留已有历史。这不适用于无法确认结果的冷恢复或传输中断。`preview_summary_replay` 在工具回传触发后台压缩后，等主答完成再让摘要成功、断流或明确返回未完成。普通 GPT 已交付的终答可在重开或切换订阅后查看，摘要未报告用量时仍保留错误，不补估令牌。未交付的 Fusion 缓冲文字不写入可见问答，也不随切换订阅导入。
+
+`native_upload_replay` 和 `native_tool_budget_replay` 分别在本地模拟工具结果分片上传遇到 Close 1012、工具后下一次请求被进程预算拦截。重新启动隔离 Runtime 后显式继续，核对原会话 ID、原题和工具结果，不重发旧请求。普通限流明确拒绝与连接中断分开验证。
+
+回放会通过 SDK 附加合成 PNG，检查图片到达起草模型的 `input_image`、图片数据未进入路由请求。Judge 连续两次使用只读 `view`，每次都核对后续输入含对应文件内容；再分别模拟审查和起草断流，核对修复交接及提示。此测试不操作系统剪贴板，也不请求付费视觉推理。
 
 `native_fusion_stdio_live` 另需先构建默认程序、完成 `vscode setup` 并显式授权。`C3_NATIVE_TEST=fusion-stdio-catalog` 只查目录；`fusion-stdio-live` 和 `fusion-stdio-max` 分别会提交真实 High 和 Max 合成题并消耗订阅额度。Cargo 的 `--offline` 不限制运行时联网。
 
