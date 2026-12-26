@@ -24,13 +24,14 @@ fn models_fixture() -> Result<Vec<Model>> {
 fn metadata() -> Value {
     let rows = [DRAFT, JUDGE, REPAIR, FALLBACK, "claude-test"].map(|id| {
         let gpt = id.starts_with("gpt-");
+        let (window, prompt) = if id == DRAFT { (48_000, 32_000) } else { (200_000, 180_000) };
         json!({
             "id":id,"name":id,"object":"model","model_picker_enabled":true,
             "vendor":if gpt {"OpenAI"} else {"Anthropic"},
             "policy":{"state":"enabled"},
             "supported_endpoints":[if gpt {"/responses"} else {"/v1/messages"}],
             "capabilities":{"type":"chat","family":id,"tokenizer":"o200k_base",
-                "limits":{"max_context_window_tokens":200000,"max_prompt_tokens":180000,"max_output_tokens":16000},
+                "limits":{"max_context_window_tokens":window,"max_prompt_tokens":prompt,"max_output_tokens":16000},
                 "supports":{"streaming":true,"tool_calls":true,"reasoning_effort":["medium","high"]}}
         })
     });
@@ -91,6 +92,7 @@ impl CopilotRequestHandler for Replay {
         let url = url::Url::parse(&req.url).unwrap();
         let value = match (req.method.as_str(), url.path()) {
             ("GET", "/meta") => metadata(),
+            ("GET", "/models") => metadata()["models"].take(),
             ("POST", "/model/fusion") => {
                 let raw: Value = serde_json::from_slice(&req.body).unwrap();
                 let reply = match raw["fusion_mode"].as_str() {
@@ -310,7 +312,7 @@ async fn native_fusion_replay() -> Result<()> {
         .spawn()?;
     let (host, pipe) = duplex(65536);
     let (input, output) = io::split(pipe);
-    let (mut handler, fake) = fixture(15)?;
+    let (mut handler, fake) = fixture(18)?;
     handler.models = Catalog(models_fixture()?.into());
     handler.picker = Arc::new(picker::Picker::persistent(cwd.path().join("picker")));
     let replay = Arc::new(Replay::default());
@@ -376,6 +378,7 @@ async fn native_fusion_replay() -> Result<()> {
             assert_eq!(routes[3]["fusion_mode"], "hydrafusion-max");
         }
         speed_round_trip(&client, cwd.path(), &fake, &replay).await?;
+        compact_on_switch(&client, cwd.path(), &fake).await?;
         Ok::<_, anyhow::Error>(())
     };
     let result = tokio::time::timeout(Duration::from_secs(55), test).await;
@@ -394,6 +397,98 @@ async fn native_fusion_replay() -> Result<()> {
         replay.unexpected.lock()
     );
     result?
+}
+
+async fn compact_on_switch(client: &Client, cwd: &Path, fake: &Fake) -> Result<()> {
+    let mut permissions = crate::permission::Terminal::new(cwd.canonicalize()?, false);
+    permissions.interactive = false;
+    let session = client
+        .create_session(
+            CreateSessionOptions::default()
+                .with_model(REPAIR)
+                .with_working_directory(cwd)
+                .with_enable_config_discovery(false)
+                .with_inference(|i| i.with_context_tier("long_context"))
+                .with_tools(|t| t.with_available_tools(vec!["view".to_owned()]))
+                .with_permissions(|p| p.with_on_request(Arc::new(permissions)))
+                .with_github(|g| g.with_telemetry_enabled(false)),
+        )
+        .await?;
+    let mut history = crate::history::History::default();
+    for i in 0..18 {
+        history.visible.push(crate::history::Exchange {
+            id: uuid::Uuid::new_v4().to_string(),
+            prompt: format!("Inspect synthetic example {i}."),
+            answer: " sample marker".repeat(2000),
+            source: "chatgpt".into(),
+            model: REPAIR.into(),
+            time: 0,
+            incomplete: false,
+            interrupted: false,
+        });
+    }
+    session
+        .rpc()
+        .history()
+        .import_conversation(serde_json::from_value(history.import())?)
+        .await?;
+    let summary = crate::wire::cache_key("isolated", session.id().as_ref(), "vscode/compaction");
+    *fake.summaries.lock() = Some((summary.clone(), "HYDRA_COMPACTED_HISTORY"));
+    fake.next([
+        Answer::Text("after-switch"),
+        Answer::Text(r#"{"score":5,"rationale":"Accepted."}"#),
+    ]);
+    let start = fake.log.lock().len();
+    let mut events = session.subscribe();
+    session
+        .set_model(
+            "hydra-gpt-fusion-fast",
+            Some(copilot_sdk::SetModelOptions::default().with_reasoning_effort("high")),
+        )
+        .await?;
+    let (answer, done) = send_turn(&session, TASK).await?;
+    assert_eq!(answer, "after-switch");
+    assert_eq!(done["requestCount"], 2);
+    loop {
+        let event = events.recv().await?;
+        let data = event.data;
+        match event.event_type.as_str() {
+            "session.compaction_complete" => {
+                assert_eq!(data["trigger"], "model_switch");
+                assert_eq!(data["success"], true);
+                break;
+            }
+            "session.idle" => anyhow::bail!("未发生模型切换压缩"),
+            _ => (),
+        }
+    }
+    let log = fake.log.lock();
+    let sent = &log[start..];
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0]["model"], REPAIR);
+    assert_eq!(sent[1]["model"], DRAFT);
+    assert_eq!(sent[2]["model"], JUDGE);
+    assert_eq!(sent[0]["prompt_cache_key"], summary);
+    for field in [
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "service_tier",
+    ] {
+        assert!(sent[0].get(field).is_none(), "摘要不应包含 {field}");
+    }
+    assert!(
+        sent[1]["input"]
+            .to_string()
+            .contains("HYDRA_COMPACTED_HISTORY")
+    );
+    assert!(
+        sent[1]["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    assert_eq!(sent[1]["service_tier"], "priority");
+    Ok(())
 }
 
 async fn speed_round_trip(client: &Client, cwd: &Path, fake: &Fake, replay: &Replay) -> Result<()> {

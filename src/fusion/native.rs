@@ -132,12 +132,8 @@ impl Turn {
             "Fusion 请求了未授权的 {model}"
         );
         if compaction {
-            ensure!(
-                self.progress.id.is_some()
-                    && (raw["tools"].is_null()
-                        || raw["tools"].as_array().is_some_and(Vec::is_empty)),
-                "未确认 Fusion 压缩请求"
-            );
+            ensure!(self.progress.id.is_some(), "未确认 Fusion 压缩请求");
+            super::check_compaction_tools(raw)?;
             return Ok(Some("compaction".into()));
         }
         self.progress.claim(model, key)
@@ -336,6 +332,36 @@ impl NativeFusion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_requires_a_resolved_plan_and_disabled_tools() -> Result<()> {
+        let mut turn = Turn::default();
+        turn.accept(
+            &json!({"steps":[{"role":"generation","model_id":"gpt-test"}]}),
+            HashSet::from(["gpt-test".into()]),
+        )?;
+        let mut raw = json!({"tools":[{"type":"function","name":"view"}],"tool_choice":"none"});
+        assert!(turn.claim("gpt-test", "summary", true, &raw).is_err());
+        turn.observe("session.fusion_resolved", &json!({
+            "fusionId":"f","routeSource":"capi_plan","pattern":"single","primaryModel":"gpt-test"
+        }))?;
+        assert!(turn.claim("gpt-other", "summary", true, &raw).is_err());
+        assert_eq!(
+            turn.claim("gpt-test", "summary", true, &raw)?.as_deref(),
+            Some("compaction")
+        );
+        for choice in [
+            Value::Null,
+            json!("auto"),
+            json!("required"),
+            json!({"type":"function","name":"view"}),
+        ] {
+            raw["tool_choice"] = choice;
+            assert!(turn.claim("gpt-test", "summary", true, &raw).is_err());
+        }
+        assert!(turn.progress.seen.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn candidates_respect_enabled_tiers_and_native_policy() -> Result<()> {

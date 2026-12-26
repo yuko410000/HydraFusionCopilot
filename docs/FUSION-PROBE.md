@@ -13,7 +13,7 @@ High 的 Astra 是首份方案的条件修复角色，不是备用或宿主重�
 
 选择 **Copilot Fusion → High / Max** 时，GitHub 负责路由。Hydra 不设置云端候选名单、不改写角色、不自动换档，原生方案、Runtime 补充目标和实际推理都必须符合当前会话和订阅的交集。未选档的新 `fusion` 会话优先 High；普通 Auto、显式档位和恢复的会话不被改写。
 
-本地回放使用已校验的 Runtime、模拟账号、模拟路由和模拟推理，覆盖审查通过、同会话追问后拒绝并修复、拒绝越界方案、Max 单模型以及阻止普通回退：
+本地回放使用已校验的 Runtime、模拟账号、模拟路由和模拟推理，覆盖审查通过、同会话追问后拒绝并修复、拒绝越界方案、Max 单模型以及阻止普通回退。另从启用工具的长上下文 GPT 会话切换到较小窗口的 Fusion High，核对原生 `model_switch` 压缩成功、起草模型收到摘要且仍能使用工具。摘要单独走 Standard，不计入 Fusion 阶段请求数：
 
 ```powershell
 cargo test --locked --offline --lib native_fusion_replay -- --ignored --nocapture
@@ -52,7 +52,7 @@ cargo test --locked --offline --lib native_fusion_replay -- --ignored --nocaptur
 
 宿主保持原生会话。主模型、审查模型和上下文摘要分别使用独立的缓存键。缓存是否实际命中由上游返回的用量确认，不能由复用缓存键推断。严格模式如需改档，只允许撤回带本次唯一标记、文本一致、无模型或工具执行记录的失败提交。发现其他消息、后台活动或未知事件时保留原记录并停止。真实路由配合模拟模型连续两轮验证中，首问路由两次，追问直接在 Max 路由一次，每轮当前问题只在主模型输入中出现一次。
 
-[SDK 的无限会话](https://github.com/microsoft/copilot-sdk/blob/v2.0.16/rust/src/types.rs#L1421-L1432)默认在使用量到达 80% 时开始后台压缩，到达 95% 仍未完成才等待。生产构建沿用 Runtime 的设置，实际阈值以会话元数据为准。手动输入 `/compact` 同样由 Copilot 生成摘要。摘要使用 Runtime 选定、当前订阅可用的 GPT，计入订阅用量，与 Fusion 的起草、审查和修复分开统计。摘要模型不匹配、请求带工具或无法确认所属会话时停止。
+[SDK 的无限会话](https://github.com/microsoft/copilot-sdk/blob/v2.0.16/rust/src/types.rs#L1421-L1432)默认在使用量到达 80% 时开始后台压缩，到达 95% 仍未完成才等待。生产构建沿用 Runtime 的设置，实际阈值以会话元数据为准。手动输入 `/compact` 同样由 Copilot 生成摘要。摘要使用 Runtime 选定、当前订阅可用的 GPT，计入订阅用量，与 Fusion 的起草、审查和修复分开统计。若 Runtime 在压缩时保留工具定义但明确设置 `tool_choice: "none"`，宿主在发送摘要前移除这些定义。工具仍可调用、摘要模型不匹配或无法确认所属会话时停止。
 
 用固定示例和模拟模型做了两组独立回归。自动压缩组导入 12 条合成历史，Runtime 报告输入预算 24,000、压缩阈值 19,200。它先生成摘要，再由 Sol 起草和 Luna 审查。手动组在审查通过后输入 `/compact`，没有额外的 GitHub 路由。两组都在原会话追问并确认主模型实际收到摘要。上述回归使用真实 Runtime 和 GitHub 路由，没有消耗真实模型推理来检验摘要质量。
 

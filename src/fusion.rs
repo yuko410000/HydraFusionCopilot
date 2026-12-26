@@ -254,6 +254,17 @@ fn model_id(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| valid_id(s))
 }
 
+fn check_compaction_tools(raw: &Value) -> Result<()> {
+    ensure!(
+        raw["tools"].is_null()
+            || raw["tools"]
+                .as_array()
+                .is_some_and(|tools| { tools.is_empty() || raw["tool_choice"] == "none" }),
+        "Fusion 压缩请求不能调用工具"
+    );
+    Ok(())
+}
+
 fn phase_title(role: &str) -> &'static str {
     match role {
         "single" => "生成",
@@ -714,10 +725,7 @@ impl SessionRoute {
                 && (self.manual_compaction || (state.routed && state.id.is_some())),
             "尚未确认可压缩的 Fusion 会话"
         );
-        ensure!(
-            raw["tools"].is_null() || raw["tools"].as_array().is_some_and(Vec::is_empty),
-            "压缩请求不能调用工具"
-        );
+        check_compaction_tools(raw)?;
         self.profile(raw)
     }
     pub async fn claim(&self, raw: &Value, invocation: &str) -> Result<Phase> {

@@ -118,6 +118,10 @@ impl Handler {
         ctx: &CopilotRequestContext,
     ) -> Result<CopilotHttpResponse> {
         let role = self.fusion.claim(ctx, &raw).await?;
+        if role.as_deref() == Some("compaction") {
+            // 切换模型时 Runtime 会沿用工具定义，但以 tool_choice=none 禁用它们。
+            raw["tools"].take();
+        }
         let model = self
             .models
             .find(raw["model"].as_str().context("缺少 GPT 型号")?)?;

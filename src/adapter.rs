@@ -306,6 +306,7 @@ impl Active {
             );
             if compaction {
                 let p = f.summary(&raw)?;
+                raw["tools"].take();
                 let name = format!("Copilot 上下文压缩 · {}", p.selected.model);
                 let buffered = raw["stream"] != true;
                 if buffered {
