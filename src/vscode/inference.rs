@@ -117,8 +117,9 @@ impl Handler {
         mut raw: Value,
         ctx: &CopilotRequestContext,
     ) -> Result<CopilotHttpResponse> {
-        let role = self.fusion.claim(ctx, &raw).await?;
-        if role.as_deref() == Some("compaction") {
+        let mut claim = self.fusion.claim(ctx, &raw).await?;
+        let role = claim.as_ref().map(|c| c.role.as_str());
+        if role == Some("compaction") {
             // 切换模型时 Runtime 会沿用工具定义，但以 tool_choice=none 禁用它们。
             raw["tools"].take();
         }
@@ -152,7 +153,7 @@ impl Handler {
         let mut profile = model.profile("auto", effort)?;
         let mut speed = if foreground {
             self.picker
-                .speed(session, &model.slug, model.supports_fast, role.as_deref())?
+                .speed(session, &model.slug, model.supports_fast, role)?
         } else {
             None
         };
@@ -176,9 +177,13 @@ impl Handler {
                 !(t["type"] == "tool_search" && t.as_object().is_some_and(|o| o.len() == 1))
             });
         }
-        let name = match role.as_deref() {
+        let name = match role {
             Some("judge" | "critic") => format!("vscode/review/{}", model.slug),
             Some("compaction") => "vscode/compaction".into(),
+            Some("subagent") => format!(
+                "vscode/sub/{}",
+                crate::wire::digest(ctx.agent_id.as_deref().context("子代理缺少标识")?)
+            ),
             Some(_) => "vscode/fusion/main".into(),
             None => format!(
                 "vscode/{}/{}",
@@ -195,6 +200,9 @@ impl Handler {
                 .read_response()
                 .await
                 .map_err(|e| upstream_error(upstream_status(&e).unwrap_or(502), e.to_string()))?;
+            if let Some(claim) = claim {
+                claim.complete();
+            }
             if let Some(speed) = speed {
                 speed.completed(download.service_tier.as_deref());
             }
@@ -206,8 +214,13 @@ impl Handler {
             loop {
                 match download.read(&events, false).await {
                     Ok(Some(bytes)) => {
-                        if download.monitor.complete() && let Some(speed) = speed.take() {
-                            speed.completed(download.service_tier.as_deref());
+                        if download.monitor.complete() {
+                            if let Some(claim) = claim.take() {
+                                claim.complete();
+                            }
+                            if let Some(speed) = speed.take() {
+                                speed.completed(download.service_tier.as_deref());
+                            }
                         }
                         yield Ok(bytes)
                     },
@@ -215,12 +228,16 @@ impl Handler {
                     Err(e) => {
                         let message = e.to_string();
                         router.note_failure(&message);
-                        let code = match upstream_status(&e) {
+                        let status=upstream_status(&e);
+                        let code = match status {
                             Some(504) => "upstream_timeout",
                             Some(502) => "upstream_error",
+                            Some(429) if e.is::<crate::router::OrdinaryRateLimit>() => "rate_limit_exceeded",
+                            Some(429) => "upstream_error",
                             _ => "inference_interrupted",
                         };
-                        let data = json!({"type":"error","code":code,"message":message});
+                        let mut data = json!({"type":"error","code":code,"message":message});
+                        if status==Some(429) {data["status"]=429.into();}
                         yield Ok(Bytes::from(format!("event: error\ndata: {data}\n\n")));
                         break;
                     }
@@ -275,10 +292,15 @@ impl CopilotRequestHandler for Handler {
             }
         };
         Ok(result.unwrap_or_else(|e| {
-            let message = e.to_string();
-            // 路由未核准时必须整轮停止。单次推理失败由 Runtime 决定后续阶段。
+            let message = if e.is::<crate::router::QuotaPaused>() {
+                "套餐共享额度受限，请核对用量，恢复后完全退出并重新启动 VS Code，再自行发送任务"
+                    .to_owned()
+            } else {
+                e.to_string()
+            };
+            // 只有本地拒绝越界方案时才等待 Runtime 的回退事件。
             if routing {
-                self.fusion.stop(ctx, &message);
+                self.fusion.route_error(ctx, &e);
             }
             self.router.note_failure(&message);
             let (status, kind) = match upstream_status(&e) {

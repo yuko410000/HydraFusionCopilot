@@ -9,7 +9,12 @@ use copilot_sdk::{Client, ClientMode};
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, env, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    env,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::io::{
     self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -25,7 +30,7 @@ struct Envelope<'a> {
     id: Option<u64>,
 }
 
-fn frames(input: impl AsyncRead + Unpin) -> impl Stream<Item = Result<Vec<u8>>> {
+pub(super) fn frames(input: impl AsyncRead + Unpin) -> impl Stream<Item = Result<Vec<u8>>> {
     futures::stream::try_unfold(BufReader::new(input), |mut input| async move {
         let mut header = Vec::new();
         let mut length = None;
@@ -59,7 +64,7 @@ fn frames(input: impl AsyncRead + Unpin) -> impl Stream<Item = Result<Vec<u8>>> 
     })
 }
 
-async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
+pub(super) async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
     output
         .write_all(format!("Content-Length: {}\r\n\r\n", bytes.len()).as_bytes())
         .await?;
@@ -77,16 +82,174 @@ fn replace_id(bytes: &[u8], id: u64) -> Result<Vec<u8>> {
 enum Pending {
     List {
         session: bool,
+        owner: Option<String>,
     },
+    Policy(String),
     Selection {
         change: Change,
         restore: Option<Value>,
+        switch_auto: bool,
     },
     Current(String),
+    FusionTier {
+        session: String,
+        requested: String,
+        auto: bool,
+    },
+    QueueMutation {
+        session: String,
+        through: u64,
+        confirmation: &'static str,
+    },
+    QueueSnapshot {
+        session: String,
+        through: u64,
+    },
+    RemoveQueued {
+        session: String,
+        item: Option<String>,
+        through: u64,
+        confirmation: Option<&'static str>,
+    },
     Close {
         session: String,
         delete: bool,
     },
+}
+
+fn switching(pending: &HashMap<u64, Pending>, session: &str) -> bool {
+    pending.values().any(|request| {
+        matches!(request,Pending::Selection{change,..}
+        if change.switching && change.session.as_deref()==Some(session))
+    })
+}
+
+// 切换事件可能先于 deferred 回执。按发送顺序保留每一项，回执到达后改用队列 ID。
+struct QueuedChange {
+    order: u64,
+    request: Option<u64>,
+    item: Option<String>,
+    change: Change,
+    uncertain: bool,
+}
+
+struct QueueEdit {
+    revision: u64,
+    through: u64,
+    query: Option<u64>,
+    check_on_drain: bool,
+}
+
+fn pending_positions(result: &Value) -> Result<HashMap<String, usize>> {
+    result["items"]
+        .as_array()
+        .context("缺少排队列表")?
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            item["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|id| (id.to_owned(), index))
+                .context("缺少排队项标识")
+        })
+        .collect()
+}
+
+async fn check_pending(
+    sdk: Arc<Client>,
+    session: String,
+    revision: u64,
+    reply: Option<Vec<u8>>,
+) -> (String, u64, Option<Vec<u8>>, Result<()>) {
+    let read = || async {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            sdk.call(
+                "session.queue.pendingItems",
+                Some(json!({"sessionId":session,"_queueRevision":revision})),
+            ),
+        )
+        .await
+        .context("等待排队列表超时")?
+        .context("无法读取排队列表")?;
+        pending_positions(&result).map(drop)
+    };
+    let result = match read().await {
+        Err(first) if reply.is_some() => read()
+            .await
+            .with_context(|| format!("排队列表复核失败，首次错误：{first}")),
+        result => result,
+    };
+    (session, revision, reply, result)
+}
+
+fn reconcile(
+    switches: &mut VecDeque<QueuedChange>,
+    session: &str,
+    through: u64,
+    positions: &HashMap<String, usize>,
+) {
+    let covered =
+        |q: &QueuedChange| q.change.session.as_deref() == Some(session) && q.order <= through;
+    let unresolved = switches.iter().any(|q| covered(q) && q.item.is_none());
+    switches.retain_mut(|q| {
+        if !covered(q) {
+            return true;
+        }
+        let Some(item) = &q.item else {
+            return true;
+        };
+        q.uncertain = unresolved;
+        positions.contains_key(item)
+    });
+    // 可见位置包含普通消息，不能把 moveItem.toPosition 当作模型数组的下标。
+    if !unresolved {
+        switches.make_contiguous().sort_by_key(|q| {
+            q.item
+                .as_ref()
+                .filter(|_| covered(q))
+                .and_then(|id| positions.get(id))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
+}
+
+fn selection_error(id: u64, error: &anyhow::Error) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &json!({"jsonrpc":"2.0","id":id,"error":{
+        "code":-32603,"message":format!("无法保存模型选择，请重新选择：{error}")}}),
+    )?)
+}
+
+async fn warn(
+    output: &mut (impl AsyncWrite + Unpin),
+    session: &str,
+    event: &Value,
+    message: &str,
+) -> Result<()> {
+    // hook_output 是独立的临时警告，不写入模型历史。
+    let warning = json!({"jsonrpc":"2.0","method":"session.event","params":{
+        "sessionId":session,"event":{"id":uuid::Uuid::new_v4().to_string(),
+        "timestamp":event["timestamp"],"parentId":event["parentId"],"ephemeral":true,
+        "type":"session.warning","data":{"warningType":"hook_output","message":message}}}});
+    write(output, &serde_json::to_vec(&warning)?).await
+}
+
+async fn commit_event(
+    output: &mut (impl AsyncWrite + Unpin),
+    handler: &Handler,
+    session: &str,
+    event: &Value,
+    choice: Option<Choice>,
+) -> Result<()> {
+    if let Err(error) = handler.picker.commit(session, choice) {
+        handler.picker.detach(session);
+        eprintln!("无法保存模型选择：{error}");
+        warn(output, session, event, "无法保存模型选择，请重新选择。").await?;
+    }
+    Ok(())
 }
 
 // Runtime 持久化 contextTier，但不会保存宿主提供的窗口上限。VS Code 冷恢复时
@@ -94,6 +257,9 @@ enum Pending {
 async fn restore_budget(
     sdk: &Client,
     catalog: &Catalog,
+    picker: &super::picker::Picker,
+    id: u64,
+    mut switching: tokio::sync::watch::Receiver<bool>,
     session_id: String,
     limits: Value,
 ) -> Result<Value> {
@@ -103,6 +269,10 @@ async fn restore_budget(
             Some(json!({"sessionId":session_id,"applyManagedDefaults":false})),
         )
         .await?;
+    // 已转发的同会话切窗可能尚未回执。成功时旧恢复作废，失败才继续补原预算。
+    if switching.wait_for(|busy| !*busy).await.is_err() || !picker.restoring(&session_id, id) {
+        return Ok(current);
+    }
     let mut patch = json!({
         "sessionId":session_id, "model":current["modelId"],
         "inference":{"contextTier":current["contextTier"],"capabilities":{"limits":limits}}
@@ -166,8 +336,12 @@ pub(super) async fn run(
     let mut handshake: Option<Vec<u8>> = None;
     let mut ready = false;
     let mut pending = HashMap::new();
-    let mut deferred: HashMap<String, Option<Choice>> = HashMap::new();
+    let mut native_models = HashMap::<String, HashSet<String>>::new();
+    let mut switches = VecDeque::<QueuedChange>::new();
+    let mut switch_order = 0;
+    let mut queue_edits = HashMap::<String, QueueEdit>::new();
     let mut restoring = FuturesUnordered::new();
+    let mut removals = FuturesUnordered::new();
     loop {
         tokio::select! {
             // 等 Runtime 接受回调后才向 VS Code 确认握手，避免首个请求抢先走 GitHub。
@@ -186,6 +360,18 @@ pub(super) async fn run(
                 };
                 write(&mut host_out, &reply).await?;
             }
+            Some((session, revision, reply, result)) = removals.next(), if !removals.is_empty() => {
+                let session:String=session;
+                let reply:Option<Vec<u8>> = reply;
+                if let Some(edit)=queue_edits.get_mut(&session).filter(|edit|edit.revision==revision) {
+                    edit.query=None;
+                    if let Err(e)=result {
+                        edit.check_on_drain=reply.is_some();
+                        eprintln!("无法核对 Runtime 队列，已停用未确认的模型选择：{e}");
+                    }
+                }
+                if let Some(reply)=reply {write(&mut host_out, &reply).await?;}
+            }
             next = host.next(), if handshake.is_none() => {
                 let Some(mut bytes) = next.transpose()? else { return Ok(()) };
                 let Envelope { method, id } = serde_json::from_slice(&bytes)?;
@@ -201,20 +387,60 @@ pub(super) async fn run(
                         if let (Some(id), Some(session)) = (id, rpc["params"]["sessionId"].as_str()) {
                             pending.insert(id,Pending::Close {session:session.into(),delete:method=="session.delete"});
                         }
-                    } else if method == "session.model.getCurrent" {
+                    } else if matches!(method,"session.queue.removeMostRecent"|"session.queue.pendingItems"|"session.queue.moveItem") {
+                        let rpc:Value=serde_json::from_slice(&bytes)?;
+                        if let (Some(id),Some(session))=(id,rpc["params"]["sessionId"].as_str())
+                            && switches.iter().any(|q|q.change.session.as_deref()==Some(session)
+                                && (q.item.is_some() || q.request.is_some())
+                                && (method!="session.queue.moveItem" || q.request.is_some() || q.item.as_deref()==rpc["params"]["id"].as_str())) {
+                            pending.insert(id,if method=="session.queue.pendingItems" {
+                                Pending::QueueSnapshot{session:session.into(),through:switch_order}
+                            } else {
+                                let confirmation=if method=="session.queue.moveItem" {"changed"} else {"removed"};
+                                Pending::QueueMutation{session:session.into(),through:switch_order,confirmation}
+                            });
+                        }
+                    } else if matches!(method,"session.model.switchFusionTier" | "session.model.switchAutoTier") {
+                        let rpc:Value=serde_json::from_slice(&bytes)?;
+                        let params=&rpc["params"];
+                        let auto=method=="session.model.switchAutoTier";
+                        let requested = params[if auto {"autoTier"} else {"fusionTier"}].as_str();
+                        if let (Some(id),Some(session),Some(tier))=(id,params["sessionId"].as_str(),requested)
+                            && handler.picker.current(session).is_some_and(|c|c.fusion()) {
+                            pending.insert(id,Pending::FusionTier{session:session.into(),requested:tier.into(),auto});
+                        }
+                    } else if matches!(method, "session.queue.removeAt" | "session.queue.clear" | "session.abort" | "session.interruptMainTurn") {
+                        let rpc: Value = serde_json::from_slice(&bytes)?;
+                        if let (Some(id),Some(session)) = (id,rpc["params"]["sessionId"].as_str()) {
+                            let removal = match method {
+                                "session.queue.removeAt" => rpc["params"]["id"].as_str().map(|item| (Some(item.to_owned()),Some("removed"))),
+                                "session.queue.clear" => Some((None,None)),
+                                "session.abort" => Some((None,Some("success"))),
+                                "session.interruptMainTurn" if rpc["params"]["flushQueued"] != true => Some((None,Some("interrupted"))),
+                                _ => None,
+                            };
+                            if let Some((item,confirmation)) = removal {
+                                pending.insert(id,Pending::RemoveQueued{session:session.into(),item,through:switch_order,confirmation});
+                            }
+                        }
+                    } else if matches!(method,"session.model.getCurrent"|"session.model.getSelectionPolicy") {
                         let rpc: Value = serde_json::from_slice(&bytes)?;
                         if let (Some(id), Some(session)) = (id,rpc["params"]["sessionId"].as_str()) {
-                            pending.insert(id,Pending::Current(session.into()));
+                            pending.insert(id,if method=="session.model.getCurrent"{Pending::Current(session.into())}else{Pending::Policy(session.into())});
                         }
                     } else if matches!(method, "models.list" | "session.model.list") {
+                        let rpc:Value=serde_json::from_slice(&bytes)?;
                         pending.insert(id.context("模型目录请求缺少 ID")?, Pending::List {
-                            session: method == "session.model.list"
+                            session: method == "session.model.list",
+                            owner:rpc["params"]["sessionId"].as_str().map(str::to_owned),
                         });
                     } else if matches!(method, "session.create" | "session.resume"
                         | "session.model.switchTo" | "session.options.update" | "session.model.setReasoningEffort") {
                         ensure!(ready, "模型回调尚未注册，拒绝启动会话");
                         let mut rpc: Value = serde_json::from_slice(&bytes)?;
                         let params = &rpc["params"];
+                        let switch_auto=method=="session.model.switchTo" && params["modelId"]=="auto"
+                            && params["providerId"].is_null() && params["autoTier"].is_null();
                         let restore = (method == "session.resume" && needs_restored_tier(params))
                             .then(||params["inference"]["capabilities"]["limits"].clone());
                         let selection = handler.picker.prepare(catalog,method,&mut rpc["params"])
@@ -228,7 +454,13 @@ pub(super) async fn run(
                                     if change.effort_only {
                                         rpc["method"] = "session.model.switchFusionTier".into();
                                     }
-                                    pending.insert(id.context("模型选择请求缺少 ID")?,Pending::Selection{change,restore});
+                                    let id = id.context("模型选择请求缺少 ID")?;
+                                    if change.switching {
+                                        if let Some(session)=change.session.as_deref(){handler.picker.switching(session,true);}
+                                        switch_order += 1;
+                                        switches.push_back(QueuedChange { order:switch_order, request:Some(id), item:None, change:change.clone(), uncertain:false });
+                                    }
+                                    pending.insert(id,Pending::Selection{change,restore,switch_auto});
                                     bytes = serde_json::to_vec(&rpc)?;
                                 } else if modified {
                                     bytes = serde_json::to_vec(&rpc)?;
@@ -256,8 +488,8 @@ pub(super) async fn run(
                     let mut rpc: Value = serde_json::from_slice(&bytes)?;
                     let params = &rpc["params"];
                     let event = &params["event"];
-                    if let (Some(session), Some(kind)) = (params["sessionId"].as_str(), event["type"].as_str())
-                        && let Some(notice) = handler.fusion.observe(session, kind, &event["data"]) {
+                    if let Some(session) = params["sessionId"].as_str()
+                        && let Some(notice) = handler.fusion.event(session, event) {
                         let (kind, data) = match notice {
                             FusionNotice::Error(message) => ("session.error", json!({"errorType":"query","message":message})),
                             FusionNotice::Warning(message) => ("session.warning", json!({"warningType":"hook_output","message":message})),
@@ -271,37 +503,71 @@ pub(super) async fn run(
                         write(&mut host_out, &serde_json::to_vec(&notification)?).await?;
                     }
                     if let Some(session) = params["sessionId"].as_str() {
-                        if event["type"] == "session.idle" && let Some(message) = handler.picker.notice(session) {
-                            // VS Code 将本地回调的 hook_output 显示为独立警告，不写入模型历史。
-                            let notice = json!({"jsonrpc":"2.0","method":"session.event","params":{
-                                "sessionId":session,"event":{
-                                    "id":uuid::Uuid::new_v4().to_string(),"timestamp":event["timestamp"],
-                                    "parentId":event["parentId"],"ephemeral":true,"type":"session.warning",
-                                    "data":{"warningType":"hook_output","message":message}
-                                }
-                            }});
-                            write(&mut host_out, &serde_json::to_vec(&notice)?).await?;
+                        if event["agentId"].is_null() && event["type"] == "session.idle" && let Some(message) = handler.picker.notice(session) {
+                            warn(&mut host_out,session,event,&message).await?;
                         }
                         if event["agentId"].is_null() && event["type"] == "session.model_deselected" {
-                            deferred.remove(session);
-                            handler.picker.commit(session,None)?;
+                            switches.retain(|q| q.change.session.as_deref()!=Some(session));
+                            commit_event(&mut host_out,&handler,session,event,None).await?;
                         }
                         if event["agentId"].is_null() && event["type"] == "session.auto_tier_switch_failed"
                             && let Some(choice) = handler.picker.current(session).filter(Choice::fusion) {
                             let state = json!({"modelId":"auto","autoTier":event["data"]["effectiveAutoTier"]});
                             let restored = if state["autoTier"].is_null() {None} else {Choice::sync(Some(choice),&state)};
-                            handler.picker.commit(session,restored)?;
+                            commit_event(&mut host_out,&handler,session,event,restored).await?;
                         }
                         if event["agentId"].is_null() && matches!(event["type"].as_str(),Some("session.model_change"|"session.start")) {
                             let field = if event["type"]=="session.start" {"selectedModel"} else {"newModel"};
-                            if let Some(id) = event["data"][field].as_str()
-                                && let Some(choice) = deferred.get(session)
-                                && choice.as_ref().is_none_or(|c| c.matches(id)) {
-                                handler.picker.commit(session,choice.clone())?;
-                                deferred.remove(session);
+                            if event["type"]=="session.model_change" && event["data"]["cause"].is_null()
+                                && let Some(id) = event["data"][field].as_str() {
+                                let matches=|q:&QueuedChange|q.change.session.as_deref()==Some(session) && q.change.matches(id);
+                                // 队列移动已发出但还没回执，不能用旧顺序认领提前到达的事件。
+                                for request in pending.values() {
+                                    if let Pending::QueueMutation{session:owner,through,confirmation:"changed"}=request
+                                        && owner==session {
+                                        for q in switches.iter_mut().filter(|q| q.order<=*through && matches(q)) {
+                                            q.uncertain=true;
+                                        }
+                                    }
+                                }
+                                if id=="auto" && event["data"]["previousModel"]=="auto"
+                                    && event["data"]["source"]=="sdk"
+                                    && (Choice::ordinary_auto(&event["data"]["autoTier"])
+                                        || event["data"].get("autoTier")==Some(&Value::Null))
+                                    && matches!(event["data"]["previousAutoTier"].as_str(), Some("hydrafusion"|"hydrafusion-max"))
+                                    && handler.picker.current(session).is_some_and(|c| c.fusion()) {
+                                    // 普通 Auto 只在原生切换已生效时清除 Fusion 速度偏好。
+                                    handler.fusion.clear_ended(session);
+                                    commit_event(&mut host_out,&handler,session,event,None).await?;
+                                // 同型号的早期选择未核销，不能越过它认领后来的 Fast。
+                                } else if let Some(index)=switches.iter().position(matches)
+                                    && !switches[index].uncertain
+                                    && let Some(queued)=switches.remove(index) {
+                                    if queued.change.switches_to_regular_model() {
+                                        handler.fusion.clear_ended(session);
+                                    }
+                                    // 同型号重选可能先发不含档位的 auto → auto 事件，等本次 RPC 的权威快照。
+                                    let awaiting_auto=id=="auto" && event["data"]["previousModel"]=="auto"
+                                        && event["data"].get("autoTier").is_none()
+                                        && queued.request.and_then(|key|pending.get(&key)).is_some_and(|request|
+                                            matches!(request,Pending::Selection{switch_auto:true,..}));
+                                    if !awaiting_auto {
+                                        commit_event(&mut host_out,&handler,session,event,queued.change.choice).await?;
+                                    }
+                                } else if event["data"]["source"]=="sdk" && switches.iter().any(|q|
+                                    q.uncertain && q.item.is_some() && q.change.switches_to_regular_model() && matches(q)) {
+                                    // 事件确认了普通型号，但无法据此认领队列项或恢复 Fast。
+                                    handler.fusion.clear_ended(session);
+                                    commit_event(&mut host_out,&handler,session,event,None).await?;
+                                    // 双读失败后只在首次实际出队时再查一次，不轮询，也不重复队列操作。
+                                    if let Some(edit)=queue_edits.get_mut(session)
+                                        && std::mem::take(&mut edit.check_on_drain) {
+                                        removals.push(check_pending(sdk.clone(),session.to_owned(),edit.revision,None));
+                                    }
+                                }
                             }
                             let selection = pending.values().find_map(|p| match p {
-                                Pending::Selection{change,..} if change.session.as_deref()==Some(session) => Some(change.choice.clone()),
+                                Pending::Selection{change,..} if !change.switching && change.session.as_deref()==Some(session) => Some(change.choice.clone()),
                                 _ => None,
                             }).unwrap_or_else(||handler.picker.current(session));
                             if let Some(choice) = selection {
@@ -312,6 +578,14 @@ pub(super) async fn run(
                     }
                 } else if let (None, Some(id)) = (method, id) {
                     if id >= SDK_BASE {
+                        // 必须按 Runtime 帧顺序核销。SDK future 被唤醒前，后面的切换可能已出队。
+                        if let Some((session,edit))=queue_edits.iter_mut().find(|(_,e)|e.query==Some(id)) {
+                            edit.query=None;
+                            let rpc:Value=serde_json::from_slice(&bytes)?;
+                            if let Ok(ids)=pending_positions(&rpc["result"]) {
+                                reconcile(&mut switches,session,edit.through,&ids);
+                            }
+                        }
                         write(&mut to_sdk, &replace_id(&bytes, id - SDK_BASE)?).await?;
                         continue;
                     }
@@ -325,12 +599,34 @@ pub(super) async fn run(
                             continue;
                         }
                     } else if let Some(request) = pending.remove(&id) {
+                        if let Pending::Selection{change,..}=&request && change.switching
+                            && let Some(session)=change.session.as_deref() {
+                            handler.picker.switching(session,switching(&pending,session));
+                        }
                         let mut rpc: Value = serde_json::from_slice(&bytes)?;
+                        if let Some(index) = switches.iter().position(|q| q.request == Some(id)) {
+                            if rpc["result"]["deferred"] == true {
+                                let queued = &mut switches[index];
+                                queued.request = None;
+                                queued.item = rpc["result"]["queueId"].as_str().map(str::to_owned);
+                            } else {
+                                switches.remove(index);
+                            }
+                        }
                         if let Some(result) = rpc.get_mut("result") {
                             match request {
-                                Pending::List {session} => {
+                                Pending::List {session,owner} => {
+                                    if session && let Some(owner)=owner {
+                                        native_models.insert(owner,catalog.native_ids(result));
+                                    }
                                     catalog.list(session, result)?;
                                     bytes = serde_json::to_vec(&rpc)?;
+                                }
+                                Pending::Policy(session) => {
+                                    if let Some(ids)=native_models.get(&session){
+                                        catalog.selection_policy(result,ids);
+                                        bytes=serde_json::to_vec(&rpc)?;
+                                    }
                                 }
                                 Pending::Current(session) => {
                                     if let Some(choice) = handler.picker.current(&session) {
@@ -338,39 +634,88 @@ pub(super) async fn run(
                                         bytes = serde_json::to_vec(&rpc)?;
                                     }
                                 }
-                                Pending::Close{session,delete} => {
-                                    deferred.remove(&session);
-                                    handler.fusion.clear(&session);
-                                    if delete {
-                                        handler.picker.commit(&session,None)?;
-                                    } else {
+                                Pending::FusionTier{session,requested,auto} => {
+                                    if let Some(choice)=handler.picker.current(&session)
+                                        .and_then(|c|c.confirmed_tier(&requested,auto,result))
+                                        && let Err(e)=handler.picker.commit(&session,Some(choice)) {
                                         handler.picker.detach(&session);
+                                        bytes=selection_error(id,&e)?;
+                                    }
+                                }
+                                Pending::QueueSnapshot{session,through} => {
+                                    if queue_edits.get(&session).is_none_or(|edit|edit.revision<=through)
+                                        && switches.iter().any(|q|q.uncertain && q.change.session.as_ref()==Some(&session)) {
+                                        match pending_positions(result) {
+                                            Ok(ids)=>reconcile(&mut switches,&session,through,&ids),
+                                            Err(e)=>eprintln!("无法核对 Runtime 队列：{e}"),
+                                        }
+                                    }
+                                }
+                                Pending::QueueMutation{session,through,confirmation} => {
+                                    if result[confirmation]==true {
+                                        switch_order+=1;
+                                        let revision=switch_order;
+                                        queue_edits.insert(session.clone(),QueueEdit{revision,through,query:None,check_on_drain:false});
+                                        for q in &mut switches {
+                                            if q.change.session.as_ref()==Some(&session) && q.order<=through && q.item.is_some() {
+                                                q.uncertain=true;
+                                            }
+                                        }
+                                        removals.push(check_pending(sdk.clone(),session,revision,Some(bytes)));
+                                        continue;
+                                    }
+                                }
+                                Pending::Close{session,delete} if result["success"]!=false => {
+                                    native_models.remove(&session);
+                                    queue_edits.remove(&session);
+                                    switches.retain(|q| q.change.session.as_ref()!=Some(&session));
+                                    handler.fusion.clear(&session);
+                                    handler.picker.detach(&session);
+                                    if delete && let Err(e)=handler.picker.commit(&session,None) {
+                                        bytes=serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,
+                                            "error":{"code":-32603,"message":format!("Runtime 已删除会话，但本地偏好清理失败：{e}")}}))?;
+                                    }
+                                }
+                                Pending::Close{..} => (),
+                                Pending::RemoveQueued{session,item,through,confirmation} => {
+                                    // 中断回执到达时，同一会话可能已经排入了下一次选择。
+                                    if confirmation.is_none_or(|key|result[key]==true) {
+                                        switches.retain(|q| q.change.session.as_ref()!=Some(&session)
+                                            || q.order>through || (item.is_some() && q.item!=item));
                                     }
                                 }
                                 Pending::Selection {change,..} if result["deferred"]==true => {
-                                    if let Some(session) = change.session {
-                                        deferred.insert(session,change.choice);
+                                    if !change.switching && change.session.is_some() {
+                                        switch_order += 1;
+                                        switches.push_back(QueuedChange{order:switch_order,request:None,item:result["queueId"].as_str().map(str::to_owned),change,uncertain:false});
                                     }
                                 }
-                                Pending::Selection {change,restore} if change.applied(result) => {
+                                Pending::Selection {change,restore,switch_auto} if change.applied(result) => {
                                     let session = change.session.or_else(||result["sessionId"].as_str().map(str::to_owned))
                                         .context("Runtime 未返回模型选择所属会话")?;
-                                    deferred.remove(&session);
                                     let mut choice = change.choice;
                                     if let Some(limits) = restore {
-                                        let restore = restore_budget(&sdk, catalog, session.clone(), limits);
+                                        let gate=handler.picker.begin_restore(&session,id,switching(&pending,&session));
+                                        let restore = restore_budget(&sdk, catalog,&handler.picker,id,gate,session.clone(), limits);
                                         let picker = handler.picker.clone();
                                         restoring.push(async move {
-                                            let apply = async {
-                                                let current = restore.await?;
-                                                choice = Choice::sync(choice,&current);
-                                                picker.commit(&session,choice)
-                                            };
-                                            (id, bytes, tokio::time::timeout(Duration::from_secs(10),apply).await)
+                                            let result=tokio::time::timeout(Duration::from_secs(10),restore).await;
+                                            let latest=picker.finish_restore(&session,id);
+                                            let result=result.map(|r|r.and_then(|current|{
+                                                if latest {picker.commit(&session,Choice::sync(choice,&current))} else {Ok(())}
+                                            }));
+                                            (id, bytes, result)
                                         });
                                         continue;
                                     }
                                     if result["modelState"]["modelId"].is_string() {
+                                        let state=&result["modelState"];
+                                        // pendingAutoTier 显式为 null 表示复位待激活，不等于已回到默认档。
+                                        if switch_auto && state["modelId"]=="auto" && state["providerId"].is_null()
+                                            && state.get("pendingAutoTier")==Some(&Value::Null)
+                                            && matches!(state["autoTier"].as_str(),Some("hydrafusion"|"hydrafusion-max")) {
+                                            choice=handler.picker.current(&session).filter(Choice::fusion);
+                                        }
                                         choice = Choice::sync(choice,&result["modelState"]);
                                     } else if let Some(id) = result["modelId"].as_str() {
                                         choice = choice.filter(|c|c.matches(id));
@@ -385,8 +730,7 @@ pub(super) async fn run(
                                     }
                                     if let Err(e) = handler.picker.commit(&session,choice) {
                                         handler.picker.detach(&session);
-                                        bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"error":{
-                                            "code":-32603,"message":format!("无法保存模型速度，请重新选择：{e}")}}))?;
+                                        bytes = selection_error(id,&e)?;
                                     }
                                 }
                                 Pending::Selection {..} => (),
@@ -399,8 +743,21 @@ pub(super) async fn run(
             next = callbacks.next() => {
                 let mut bytes = next.context("Copilot 模型回调连接已断开")??;
                 let Envelope { method, id } = serde_json::from_slice(&bytes)?;
-                if let (Some(_), Some(id)) = (method, id) {
-                    bytes = replace_id(&bytes, SDK_BASE + id)?;
+                if let (Some(method), Some(id)) = (method, id) {
+                    if method=="session.queue.pendingItems" {
+                        // 版本号仅在本地 SDK 与桥之间关联重读，不能送入 Runtime。
+                        let mut rpc:Value=serde_json::from_slice(&bytes)?;
+                        let revision=rpc["params"].as_object_mut().and_then(|p|p.remove("_queueRevision"))
+                            .and_then(|v|v.as_u64()).context("内部队列查询缺少版本号")?;
+                        if let Some(edit)=rpc["params"]["sessionId"].as_str().and_then(|s|queue_edits.get_mut(s))
+                            && edit.revision==revision {
+                            edit.query=Some(SDK_BASE+id);
+                        }
+                        rpc["id"]=(SDK_BASE+id).into();
+                        bytes=serde_json::to_vec(&rpc)?;
+                    } else {
+                        bytes = replace_id(&bytes, SDK_BASE + id)?;
+                    }
                 }
                 write(&mut child_out, &bytes).await?;
             }

@@ -24,6 +24,14 @@ fn expired() -> Registration {
         }),
     }
 }
+#[cfg(windows)]
+impl Auth {
+    pub(crate) fn signed_in_fixture(root: &Path) -> Result<Self> {
+        let auth = Self::new(root, "fixture", client()?)?;
+        auth.save(&expired())?;
+        Ok(auth)
+    }
+}
 #[test]
 fn token_rotation_and_scope() -> Result<()> {
     let r = expired();
@@ -67,19 +75,24 @@ async fn dpapi_refresh_and_local_logout() -> Result<()> {
     );
     let guard = auth.account_lock()?;
     assert!(
-        auth.access_with(&r.key(), async |_, _| panic!("locked"))
+        tokio::time::timeout(Duration::from_millis(20), auth.refresh_lock())
             .await
             .is_err()
     );
     drop(guard);
-    let result = auth
-        .access_with(&r.key(), async |client, refresh| {
+    let key = r.key();
+    let (result, concurrent) = tokio::try_join!(
+        biased;
+        auth.access_with(&key, async |client, refresh| {
             assert_eq!(client, "test-cli");
             assert_eq!(refresh, "synthetic-old-refresh");
+            tokio::task::yield_now().await;
             Ok(token_response())
-        })
-        .await?;
+        }),
+        auth.access_with(&key, async |_, _| panic!("重复刷新")),
+    )?;
     assert_eq!(result.as_str(), "synthetic-new-access");
+    assert_eq!(concurrent.as_str(), result.as_str());
     let again = auth
         .access_with(&r.key(), async |_, _| panic!("must reuse cached token"))
         .await?;

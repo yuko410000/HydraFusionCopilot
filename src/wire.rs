@@ -356,4 +356,4 @@ pub fn normalize(mut raw: Value, profile: &Profile, key: &str) -> Result<Value> 
 }
 
 mod output;
-pub(crate) use output::CompletedOutput;
+pub(crate) use output::{CompletedOutput, ResponseIdConflict};

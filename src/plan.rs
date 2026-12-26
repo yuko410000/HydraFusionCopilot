@@ -134,12 +134,50 @@ async fn responses(
     Ok(frames(response.bytes))
 }
 
+// 官方 SSE 解析器每次追加字节都会重新扫描未完成的行。仅合并无换行的片段，
+// 不拆事件、不等待凑满批次才交付行尾，解析和超时仍由 Codex 负责。
+fn coalesce_fragments(mut input: codex_client::ByteStream) -> codex_client::ByteStream {
+    use futures::StreamExt;
+    const LIMIT: usize = 128 * 1024;
+    Box::pin(async_stream::try_stream! {
+        let mut pending=Vec::new();
+        let mut lookahead = 0usize;
+        while let Some(part) = input.next().await {
+            if !pending.is_empty() && !matches!(&part, Ok(b) if b.len() <= LIMIT - pending.len()) {
+                yield std::mem::take(&mut pending).into();
+            }
+            let bytes = part?;
+            let flush = lookahead > 0 || bytes.len() >= LIMIT - pending.len()
+                || bytes.contains(&b'\n') || bytes.contains(&b'\r');
+            if !flush {
+                pending.extend_from_slice(&bytes);
+                continue;
+            }
+            // 末尾 CR 需要后一个完整字符才能与 CRLF 区分，UTF-8 最多占 4 字节。
+            lookahead = if bytes[bytes.len().saturating_sub(4)..].contains(&b'\r') {
+                4
+            } else {
+                lookahead.saturating_sub(bytes.len())
+            };
+            if pending.is_empty() {
+                yield bytes;
+            } else {
+                pending.extend_from_slice(&bytes);
+                yield std::mem::take(&mut pending).into();
+            }
+        }
+        if !pending.is_empty() {
+            yield pending.into();
+        }
+    })
+}
+
 // Copilot consumes complete Responses events. A bounded queue applies
 // backpressure. Dropping it cancels the Codex read even during a long pause.
 #[doc(hidden)]
 pub fn frames(stream: codex_client::ByteStream) -> StreamBody {
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    codex_client::sse_stream(stream, IDLE, tx);
+    codex_client::sse_stream(coalesce_fragments(stream), IDLE, tx);
     Box::pin(async_stream::try_stream! {
         while let Some(result)=rx.recv().await{
             let data=result.map_err(|e|match e{
@@ -165,13 +203,42 @@ fn session_key(body: &Value) -> Result<&str> {
     Ok(key)
 }
 
-fn translate(e: ApiError) -> anyhow::Error {
+pub(crate) fn translate(e: ApiError) -> anyhow::Error {
     match e {
         ApiError::Stream(message) if message.starts_with("idle timeout") => {
             upstream_error(504, "ChatGPT WebSocket 长时间无响应")
         }
-        ApiError::Stream(_) => {
-            upstream_error(502, "ChatGPT WebSocket 中断，未收到 response.completed")
+        ApiError::Stream(message) if message == "io timeout" => {
+            upstream_error(504, "ChatGPT WebSocket 网络读写超时")
+        }
+        ApiError::Stream(message) => {
+            // 不回显 Close 原因、地址或其他对端可控文本。
+            let cause = match message.as_str() {
+                "close frame 1005" => "收到 Close 帧，无状态码",
+                "stream closed before response.completed" => "接收流提前结束",
+                "websocket connection is closed" | "websocket closed" => "连接已关闭",
+                "missing close handshake" => "未收到 Close 帧，连接提前断开",
+                "unexpected binary frame" => "收到非预期二进制帧",
+                "connection reset" => "TCP 连接被重置",
+                "connection aborted" => "连接被中止",
+                "unexpected eof" => "连接意外结束（EOF）",
+                "io error" => "网络读写错误",
+                "capacity exceeded" => "超过接收限制",
+                "protocol error" => "协议错误",
+                "tls error" => "TLS 错误",
+                _ => "未分类的流错误",
+            };
+            let code = message
+                .strip_prefix("close frame ")
+                .and_then(|v| v.parse::<u16>().ok());
+            let detail = match code {
+                Some(n) if n != 1005 => format!("收到 Close 帧，状态码 {n}"),
+                _ => cause.into(),
+            };
+            upstream_error(
+                502,
+                format!("ChatGPT WebSocket 中断，未收到 response.completed · {detail}"),
+            )
         }
         ApiError::Transport(e) => transport_error(e),
         ApiError::ContextWindowExceeded => {
@@ -235,6 +302,8 @@ mod tests {
                 504,
             ),
             (ApiError::Stream("connection closed".into()), 502),
+            (ApiError::Stream("connection reset".into()), 502),
+            (ApiError::Stream("io timeout".into()), 504),
             (ApiError::Transport(TransportError::Timeout), 504),
         ] {
             assert_eq!(upstream_status(&translate(error)), Some(status));
@@ -299,6 +368,7 @@ mod tests {
     pub(super) struct Mock {
         pub(super) calls: Arc<AtomicUsize>,
         status: Option<StatusCode>,
+        code: Option<&'static str>,
     }
     pub(super) fn auth() -> SharedAuthProvider {
         let mut value = HeaderValue::from_static("Bearer synthetic");
@@ -337,8 +407,15 @@ mod tests {
                 return Err(TransportError::Http{status,url:None,headers:None,retry_after:None,
                     body:Some(json!({"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"never reflect me"}}).to_string())});
             }
-            let event = json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12}}});
-            let bytes = format!("event: response.completed\r\ndata: {event}\r\n\r\n");
+            let event = if let Some(code) = self.code {
+                json!({"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":code,"message":"never reflect me"}}})
+            } else {
+                json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12}}})
+            };
+            let bytes = format!(
+                "event: {}\r\ndata: {event}\r\n\r\n",
+                event["type"].as_str().unwrap()
+            );
             Ok(StreamResponse {
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
@@ -358,6 +435,34 @@ mod tests {
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
         Ok(())
     }
+    #[tokio::test]
+    async fn patched_sse_distinguishes_context_and_quota() -> Result<()> {
+        for (code, hint) in [
+            ("context_length_exceeded", "上下文"),
+            ("insufficient_quota", "额度"),
+        ] {
+            let transport = Mock {
+                code: Some(code),
+                ..Default::default()
+            };
+            let mut stream = responses(transport.clone(), auth(), body()).await?;
+            let data: Value = serde_json::from_str(&stream.next().await.expect("missing error")?)?;
+            assert_eq!(data["response"]["error"]["code"], code);
+            let mut monitor =
+                crate::metrics::Monitor::new(std::time::Instant::now(), 0, String::new());
+            let error = monitor.observe(&data).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(hint)
+                    && !message.contains("never reflect")
+                    && !message.contains(crate::metrics::LIMIT),
+                "{code}: {message}"
+            );
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn codex_transport_never_replays_or_echoes_server_messages() {
         for status in [
@@ -380,13 +485,121 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn fragmented_sse_delivers_complete_events_before_more_input() -> Result<()> {
+        use bytes::Bytes;
+        for ending in ["\n", "\r\n", "\r"] {
+            let long = "工具🛠".repeat(19_000);
+            let data = format!(
+                ": keepalive{ending}data: {long}{ending}data: 次行{ending}{ending}data:{ending}{ending}data: [DONE]{ending}{ending}data: last{ending}{ending}后"
+            );
+            let parts = data
+                .as_bytes()
+                .chunks(51)
+                .map(Bytes::copy_from_slice)
+                .map(Ok)
+                .collect::<Vec<_>>();
+            let input = futures::stream::iter(parts).chain(futures::stream::pending());
+            let mut stream = frames(Box::pin(input));
+            for expected in [format!("{long}\n次行"), "last".into()] {
+                let got = tokio::time::timeout(Duration::from_secs(3), stream.next())
+                    .await?
+                    .unwrap()?;
+                assert_eq!(got.len(), expected.len());
+                assert_eq!(got, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn split_cr_and_utf8_do_not_delay_an_event_or_hide_a_transport_error() -> Result<()> {
+        use bytes::Bytes;
+        let bytes = "data: first\r\r后"
+            .as_bytes()
+            .chunks(1)
+            .map(Bytes::copy_from_slice)
+            .map(Ok);
+        let mut s = frames(Box::pin(
+            futures::stream::iter(bytes).chain(futures::stream::pending()),
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), s.next())
+                .await?
+                .unwrap()?,
+            "first"
+        );
+        for broken in [false, true] {
+            let mut chunks = vec![
+                Ok(Bytes::from_static(b"data: one\n\ndata: two\n\n")),
+                Ok(Bytes::from_static(b"data: unfinished")),
+            ];
+            if broken {
+                chunks.push(Err(TransportError::Timeout));
+            }
+            let mut s = frames(Box::pin(futures::stream::iter(chunks)));
+            for text in ["one", "two"] {
+                assert_eq!(s.next().await.unwrap()?, text);
+            }
+            let message = s.next().await.unwrap().unwrap_err().to_string();
+            assert!(
+                message.contains(if broken {
+                    "流读取失败"
+                } else {
+                    "提前结束"
+                }),
+                "{message}"
+            );
+            assert!(s.next().await.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_sse_fragments_obey_codex_idle_timeout_and_backpressure() -> Result<()> {
+        use bytes::Bytes;
+        let input = futures::stream::iter([Ok(Bytes::from_static(b"data: incomplete"))])
+            .chain(futures::stream::pending());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        codex_client::sse_stream(
+            coalesce_fragments(Box::pin(input)),
+            Duration::from_millis(25),
+            tx,
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await?,
+            Some(Err(StreamError::Timeout))
+        ));
+
+        let polled = Arc::new(AtomicUsize::new(0));
+        let count = polled.clone();
+        let input = futures::stream::iter(
+            (0..256)
+                .map(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Bytes::from_static(b"data: small\n\n")
+                })
+                .map(Ok),
+        );
+        let mut s = frames(Box::pin(input));
+        assert_eq!(s.next().await.unwrap()?, "small");
+        tokio::task::yield_now().await;
+        assert!(polled.load(Ordering::SeqCst) < 256);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn closing_subscription_stops_codex_while_waiting_for_first_event() {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let input = Box::pin(futures::stream::once(async move {
-            let _sentinel = tx;
-            futures::future::pending().await
-        }));
+        let input = Box::pin(
+            futures::stream::iter([Ok(bytes::Bytes::from_static(b"data: partial"))]).chain(
+                futures::stream::once(async move {
+                    let _sentinel = tx;
+                    futures::future::pending().await
+                }),
+            ),
+        );
         let stream = frames(input);
+        tokio::task::yield_now().await;
         drop(stream);
         assert!(
             tokio::time::timeout(Duration::from_secs(1), rx)

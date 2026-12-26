@@ -27,6 +27,62 @@ impl std::fmt::Display for NoReply {
 }
 impl std::error::Error for NoReply {}
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct BeforeDispatchRejected(anyhow::Error);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Text,
+    Compact,
+    #[cfg(feature = "fusion-preview")]
+    Escalate,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TurnInput<'a> {
+    visible: &'a str,
+    prompt: &'a str,
+    action: Action,
+}
+
+impl<'a> TurnInput<'a> {
+    fn literal(text: &'a str) -> Self {
+        Self {
+            visible: text,
+            prompt: text,
+            action: Action::Text,
+        }
+    }
+    pub(crate) fn terminal_text(line: &'a str) -> Option<Self> {
+        match line.strip_prefix('/') {
+            Some(text) if text.starts_with('/') => Some(Self::literal(text)),
+            Some(_) => None,
+            None => Some(Self::literal(line)),
+        }
+    }
+    pub(crate) fn parse(visible: &'a str, prompt: &'a str) -> Result<Self> {
+        let action = match visible.trim() {
+            "/compact" => Action::Compact,
+            #[cfg(feature = "fusion-preview")]
+            s if s.split_whitespace().next() == Some("/escalate") => {
+                ensure!(s == "/escalate", "/escalate 只复审上一条回答，不接受参数");
+                Action::Escalate
+            }
+            _ => Action::Text,
+        };
+        ensure!(
+            action == Action::Compact || prompt.trim() != "/compact",
+            "只有直接输入 /compact 才能压缩会话"
+        );
+        Ok(Self {
+            visible,
+            prompt,
+            action,
+        })
+    }
+}
+
 pub struct Conversation {
     pub services: Arc<Services>,
     pub record: Record,
@@ -34,6 +90,11 @@ pub struct Conversation {
     permissions: Arc<crate::permission::Measured>,
     native: Option<(String, Session)>,
     lease: Option<crate::adapter::Lease>,
+    dispatch_started: bool,
+    completed_tool: bool,
+    delivered_text: bool,
+    #[cfg(feature = "fusion-preview")]
+    retracted_before_switch: bool,
     #[cfg(feature = "fusion-preview")]
     review_offer: Option<crate::fusion::ReviewOffer>,
     #[cfg(all(test, feature = "fusion-preview"))]
@@ -53,15 +114,18 @@ impl Conversation {
         ensure!(id.to_string() == record.id, "无效会话标识");
         let lock = storage::lock(&services.root.join("sessions").join(format!("{id}.lock")))?;
         let path = services.root.join("sessions").join(format!("{id}.bin"));
-        if path.try_exists()? {
+        let existing = path.try_exists()?;
+        if existing {
             record = Record::load(&services.root, &record.id, &record.account)?;
         }
         ensure!(
             record.cwd.canonicalize()? == services.cwd.canonicalize()?,
             "请在原工作目录中打开此会话"
         );
-        services.selected(&record)?;
-        record.save(&services.root)?;
+        services.owner(&record)?;
+        if !existing {
+            record.save(&services.root)?;
+        }
         let prefix = record.last_prefix.clone();
         let permissions = Arc::new(crate::permission::Measured::new(
             controls.permissions.clone(),
@@ -76,6 +140,11 @@ impl Conversation {
             permissions,
             native: None,
             lease: None,
+            dispatch_started: false,
+            completed_tool: false,
+            delivered_text: false,
+            #[cfg(feature = "fusion-preview")]
+            retracted_before_switch: false,
             #[cfg(feature = "fusion-preview")]
             review_offer: None,
             #[cfg(all(test, feature = "fusion-preview"))]
@@ -88,8 +157,15 @@ impl Conversation {
         })
     }
     pub fn select(&mut self, provider: Source, p: &Profile) -> Result<()> {
-        if self.services.selected(&self.record)? == (provider, p.clone()) {
-            return Ok(());
+        self.select_if_changed(provider, p).map(|_| ())
+    }
+    pub(crate) fn select_if_changed(&mut self, provider: Source, p: &Profile) -> Result<bool> {
+        self.services.owner(&self.record)?;
+        if self
+            .selected()
+            .is_ok_and(|(source, current)| source == provider && current == *p)
+        {
+            return Ok(false);
         }
         let mut next = self.record.clone();
         self.services.select(&mut next, provider, p)?;
@@ -99,7 +175,7 @@ impl Conversation {
         {
             self.review_offer = None;
         }
-        Ok(())
+        Ok(true)
     }
     pub fn selected(&self) -> Result<(Source, Profile)> {
         self.services.selected(&self.record)
@@ -122,8 +198,7 @@ impl Conversation {
     ) -> Result<Turn> {
         self.send_visible(
             Uuid::new_v4().to_string(),
-            prompt,
-            prompt,
+            TurnInput::parse(prompt, prompt)?,
             attachments,
             events,
             cancel,
@@ -135,12 +210,16 @@ impl Conversation {
     pub(crate) async fn send_visible(
         &mut self,
         turn_id: String,
-        visible: &str,
-        prompt: &str,
+        input: TurnInput<'_>,
         attachments: Vec<Attachment>,
         events: Events,
         cancel: CancellationToken,
     ) -> Result<Turn> {
+        let TurnInput {
+            visible,
+            prompt,
+            action,
+        } = input;
         ensure!(!prompt.trim().is_empty(), "消息为空");
         ensure!(
             !self.record.history.visible.iter().any(|e| e.id == turn_id),
@@ -149,7 +228,7 @@ impl Conversation {
         let start = Instant::now();
         let approval_start = self.permissions.elapsed();
         let (source, p) = self.selected()?;
-        let compact = visible.trim() == "/compact";
+        let compact = action == Action::Compact;
         #[cfg(feature = "fusion-preview")]
         let fusion = source == Source::ChatGpt && crate::fusion::tier(&p.selected.model).is_some();
         #[cfg(feature = "fusion-preview")]
@@ -159,10 +238,6 @@ impl Conversation {
                 "Fusion 预览仅路由当前可见的纯文字问题，请去掉附件或选择普通模型"
             );
         }
-        ensure!(
-            compact || prompt.trim() != "/compact",
-            "只有直接输入 /compact 才能压缩会话"
-        );
         if compact {
             ensure!(
                 prompt.trim() == "/compact" && attachments.is_empty(),
@@ -175,26 +250,30 @@ impl Conversation {
                 "当前模型没有可压缩的原生会话，请先在本模型完成一轮对话"
             );
         }
+        if cancel.is_cancelled() {
+            return Err(crate::chat::Interrupted.into());
+        }
+        if source == Source::ChatGpt {
+            self.services
+                .router()
+                .context("请登录 ChatGPT")?
+                .available()?;
+        }
         #[cfg(feature = "fusion-preview")]
-        let dispatch = if visible.split_whitespace().next() == Some("/escalate") {
+        let dispatch = if action == Action::Escalate {
             ensure!(fusion, "请在原 Fusion 会话中使用 /escalate，未发起推理");
-            ensure!(
-                visible.trim() == "/escalate",
-                "/escalate 只复审上一条回答，不接受参数"
-            );
             let session = self
                 .native
                 .as_ref()
                 .context("当前会话没有可用的 Fusion 多模型复审方案")?;
             let review = self
                 .review_offer
-                .take()
+                .as_ref()
                 .context("上一轮未提供可用的 Fusion 多模型复审方案，未发起推理")?
                 .redeem(session.1.id().as_str(), &self.record.history)?;
             let _ = events.send(Event::Activity(review.activity()));
             Some(review)
         } else {
-            self.review_offer = None;
             None
         };
         // Escalate dispatches the existing task. The slash command is
@@ -203,15 +282,23 @@ impl Conversation {
         let review_prompt = dispatch.as_ref().map(|r| r.notice.clone());
         #[cfg(feature = "fusion-preview")]
         let prompt = review_prompt.as_deref().unwrap_or(prompt);
+        let previous_usage = self.record.native_usage.clone();
+        self.dispatch_started = false;
+        self.completed_tool = false;
+        self.delivered_text = false;
+        #[cfg(feature = "fusion-preview")]
+        {
+            self.retracted_before_switch = false;
+        }
         let mut turn = Turn::default();
-        let mut result = tokio::select! {
+        let mut rejected = None;
+        #[cfg(feature = "fusion-preview")]
+        let mut rejected_notice = None;
+        let result = tokio::select! {
             biased;
             _=cancel.cancelled()=>Err(crate::chat::Interrupted.into()),
             result=async{
-                if source==Source::ChatGpt{
-                    self.services.router().context("请登录 ChatGPT")?.available()?;
-                }
-                let first=self.native_turn((source,&p),prompt,attachments,&events,&mut turn,
+                let first=self.native_turn((source,&p),TurnInput { prompt, ..input },attachments,&events,&mut turn,
                     #[cfg(feature="fusion-preview")] dispatch).await;
                 #[cfg(feature="fusion-preview")]
                 let mut first=first;
@@ -221,17 +308,58 @@ impl Conversation {
                 {
                     // Only a confirmed local denial can start a successor.
                     // Keep the same native session, but bind a new SDK turn.
+                    let admission=self.services.router().context("请登录 ChatGPT")?.available();
                     if let Some(lease)=self.lease.take(){
+                        // 严格换档通过预检后由 configure 撤回原题，不得重复撤回。
+                        if !recovery.changes_tier() || admission.is_err() {
+                            let code=if recovery.changes_tier() {"request_stopped"} else {"local_model_unavailable"};
+                            rejected=Some((lease.client_turn_id.clone(),Some(code)));
+                        }
                         let _=lease.finish(&mut turn,&mut self.branch);
                     }
-                    self.services.router().context("请登录 ChatGPT")?.available()?;
+                    admission?;
                     let _=events.send(Event::Activity(recovery.activity()));
                     let notice=recovery.notice.clone();
                     turn.answer.clear();
-                    first=self.native_turn((source,&p),&notice,Vec::new(),&events,&mut turn,Some(recovery)).await;
+                    first=self.native_turn((source,&p),TurnInput::literal(&notice),Vec::new(),&events,&mut turn,Some(recovery)).await;
+                    if rejected.is_some() && let Some(lease)=&self.lease {
+                        use crate::history::RejectedFollowup;
+                        rejected_notice=Some(match lease.fusion().and_then(|f|f.escalation_receipt()) {
+                            Some((message,fusion))=>RejectedFollowup::Escalation {message,fusion},
+                            None=>RejectedFollowup::Notice {tag:lease.client_turn_id.clone(),hash:crate::wire::digest(&notice)},
+                        });
+                    }
                 }
                 first
             }=>result
+        };
+        let mut result = match result {
+            Err(e) if e.is::<crate::chat::Interrupted>() && !self.dispatch_started => {
+                return Err(e);
+            }
+            #[cfg(feature = "fusion-preview")]
+            Err(e)
+                if (e.is::<crate::fusion::TierRejectedAfterRetraction>()
+                    || (self.retracted_before_switch && e.is::<crate::chat::Interrupted>()))
+                    && turn.submitted == 0
+                    && self.lease.is_none()
+                    && self.native.as_ref().is_some_and(|(_, s)| {
+                        self.record.history.native_session.as_deref() == Some(s.id().as_str())
+                    }) =>
+            {
+                self.record.native_usage = previous_usage;
+                self.close().await;
+                return Err(e);
+            }
+            // 仅首次派发前的已确认拒绝可直接返回；重排前已有原题。
+            Err(e) if e.is::<BeforeDispatchRejected>() => {
+                let BeforeDispatchRejected(error) = e.downcast()?;
+                if turn.submitted == 0 && rejected.is_none() {
+                    return Err(error);
+                }
+                Err(error)
+            }
+            result => result,
         };
         let mut incomplete = false;
         #[cfg(feature = "fusion-preview")]
@@ -251,7 +379,22 @@ impl Conversation {
             .as_ref()
             .and_then(|l| l.fusion())
             .and_then(|f| f.successor());
+        #[cfg(feature = "fusion-preview")]
+        let notice = self
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.fusion())
+            .and_then(|f| f.notice_digest());
         if let Some(lease) = self.lease.take() {
+            #[cfg(feature = "fusion-preview")]
+            if review_prompt.is_some() && rejected.is_none() {
+                rejected_notice = lease.fusion().and_then(|f| f.rejected_review());
+            }
+            #[cfg(feature = "fusion-preview")]
+            let single_error = lease.fusion().map(|_| "request_stopped");
+            #[cfg(not(feature = "fusion-preview"))]
+            let single_error = None;
+            rejected.get_or_insert_with(|| (lease.client_turn_id.clone(), single_error));
             match lease.finish(&mut turn, &mut self.branch) {
                 Err(e) if !cancel.is_cancelled() => result = Err(e),
                 Ok(Some(false))
@@ -265,6 +408,10 @@ impl Conversation {
                     if let Some((_, session)) = &self.native {
                         result = Ok(session.id().to_string());
                         incomplete = true;
+                        #[cfg(feature = "fusion-preview")]
+                        if fusion {
+                            turn.answer.clear();
+                        }
                     }
                 }
                 Ok(None) if result.is_ok() && !compact => {
@@ -273,15 +420,86 @@ impl Conversation {
                 _ => (),
             }
         }
+        if !compact
+            && !cancel.is_cancelled()
+            && turn.submitted == 0
+            && let Some((tag, single_error)) = rejected
+            && result.as_ref().is_err_and(|e| {
+                e.is::<crate::router::QuotaPaused>() || e.is::<crate::router::BudgetExhausted>()
+            })
+            && let Some((_, session)) = self.native.as_ref()
+            && self.record.history.native_session.as_deref() == Some(session.id().as_str())
+            && let Err(e) = result
+        {
+            match crate::history::retract_rejected(
+                session,
+                &tag,
+                &crate::wire::digest(prompt),
+                single_error,
+                #[cfg(feature = "fusion-preview")]
+                rejected_notice,
+            )
+            .await
+            {
+                Ok(()) => {
+                    self.record.native_usage = previous_usage;
+                    self.close().await;
+                    return Err(e);
+                }
+                Err(reason) => {
+                    let detail = format!("{e}；{reason}；下次将仅恢复可见问答");
+                    result = Err(e.context(detail));
+                }
+            }
+        }
         // A transport break ends this generation, not the user's Copilot
         // history. Disconnect before restoring the same SDK session on a
         // later, explicit user message. Never re-submit a partial call.
-        let interrupted_session = if !compact
-            && !cancel.is_cancelled()
+        let continuing_tools = turn.submitted == 1
+            && self.record.history.visible.last().is_some_and(|last| {
+                last.interrupted
+                    && last.incomplete
+                    && last.source == source.id()
+                    && last.model == p.selected.model
+            })
+            && self.record.history.branch.as_deref()
+                == Some(&format!("{}/{}", source.id(), p.selected.model))
+            && self.native.as_ref().is_some_and(|(_, s)| {
+                self.record.history.native_session.as_deref() == Some(s.id().as_str())
+            })
+            && self.record.history.interrupted_tool_session.is_some()
+            && self.record.history.interrupted_tool_session == self.record.history.native_session;
+        let after_tool = self.completed_tool
+            && turn
+                .reports
+                .iter()
+                .any(|r| !r.incomplete && r.first_tool_ms.is_some());
+        let tool_budget = after_tool
+            && turn.submitted == turn.reports.len()
             && result
                 .as_ref()
-                .is_err_and(|e| e.is::<crate::router::StreamInterrupted>())
-        {
+                .is_err_and(|e| e.is::<crate::router::BudgetExhausted>());
+        let isolated_conflict = result.as_ref().is_err_and(|e| {
+            e.downcast_ref::<crate::wire::ResponseIdConflict>()
+                .is_some_and(|conflict| conflict.isolated)
+        });
+        let empty_break = turn.reports.is_empty()
+            && turn.answer.is_empty()
+            && result.as_ref().is_err_and(|e| {
+                e.downcast_ref::<crate::router::StreamInterrupted>()
+                    .is_some_and(|s| s.only_created)
+            });
+        let interrupted_session = if !compact
+            && !cancel.is_cancelled()
+            && result.as_ref().is_err_and(|e| {
+                e.is::<crate::router::StreamInterrupted>()
+                    || tool_budget
+                    || (after_tool && e.is::<crate::router::UploadInterrupted>())
+                    || (self.delivered_text
+                        && !turn.answer.trim().is_empty()
+                        && e.is::<crate::adapter::IncompleteSummary>())
+                    || ((!turn.reports.is_empty() || continuing_tools) && isolated_conflict)
+            }) {
             self.native.as_ref().map(|(_, s)| s.id().to_string())
         } else {
             None
@@ -291,16 +509,16 @@ impl Conversation {
                 let _ = tokio::time::timeout(Duration::from_secs(4), s.abort()).await;
                 let _ = s.disconnect().await;
             }
-            if !compact
-                && interrupted_session.is_none()
-                && self
-                    .record
-                    .history
-                    .branch
-                    .as_deref()
-                    .is_some_and(|key| key.starts_with(source.id()))
-            {
-                self.record.history.native_session = None;
+            let same_branch = self.record.history.branch.as_deref()
+                == Some(&format!("{}/{}", source.id(), p.selected.model));
+            if !compact && interrupted_session.is_none() && (same_branch || self.dispatch_started) {
+                if same_branch {
+                    self.record.history.native_session = None;
+                    self.record.history.interrupted_tool_session = None;
+                } else {
+                    // 新分支未落入历史，不能把它上报的预算附到旧会话。
+                    self.record.confirmed_budget = None;
+                }
                 self.record.native_usage = None;
                 self.record.native_context = None;
             }
@@ -341,6 +559,11 @@ impl Conversation {
         if let Some(native_id) = result.as_ref().ok().or(interrupted_session.as_ref())
             && !compact
         {
+            // Fusion 要到本轮成功后才交付文字；后台压缩断流时不能把缓冲稿导入可见历史。
+            #[cfg(feature = "fusion-preview")]
+            if fusion && interrupted_session.is_some() {
+                turn.answer.clear();
+            }
             self.record.history.push(
                 Exchange {
                     id: turn_id,
@@ -350,21 +573,32 @@ impl Conversation {
                     model: p.selected.model,
                     time: now,
                     incomplete: incomplete || interrupted_session.is_some(),
-                    interrupted: interrupted_session.is_some(),
+                    interrupted: interrupted_session.is_some() && !tool_budget,
                 },
                 native_id.clone(),
             );
-            #[cfg(feature = "fusion-preview")]
-            if let Some((Some(notice), _)) = &successor
-                && result.is_ok()
-                && !self.record.history.fusion_notices.contains(notice)
+            if interrupted_session.is_some()
+                && !tool_budget
+                && (after_tool || (continuing_tools && (isolated_conflict || empty_break)))
             {
-                self.record.history.fusion_notices.push(notice.clone());
+                self.record.history.interrupted_tool_session = Some(native_id.clone());
+            }
+            #[cfg(feature = "fusion-preview")]
+            if let Some(notice) = notice
+                && !self.record.history.fusion_notices.contains(&notice)
+            {
+                self.record.history.fusion_notices.push(notice);
             }
         }
         self.record.save(&self.services.root)?;
         result.map_err(|error| {
-            if interrupted_session.is_some() {
+            if tool_budget && interrupted_session.is_some() {
+                let detail = format!(
+                    "{error}。已保留工具历史，请在新进程中用 --resume {} 打开会话后自行继续。",
+                    self.record.id
+                );
+                error.context(detail)
+            } else if interrupted_session.is_some() {
                 let detail = format!("{error}。已保留 Copilot 会话，可在本会话发送“继续”。");
                 error.context(detail)
             } else {
@@ -380,7 +614,7 @@ impl Conversation {
         // until SDK completion, subscription usage and persistence all agree.
         #[cfg(feature = "fusion-preview")]
         if fusion && !compact {
-            if let Some((_, caption)) = successor {
+            if let Some(caption) = successor {
                 let _ = events.send(Event::Text(caption));
             }
             if let Some(offer) = review_offer {
@@ -394,13 +628,15 @@ impl Conversation {
     async fn native_turn(
         &mut self,
         selection: (Source, &Profile),
-        prompt: &str,
+        input: TurnInput<'_>,
         attachments: Vec<Attachment>,
         events: &Events,
         turn: &mut Turn,
         #[cfg(feature = "fusion-preview")] recovery: Option<crate::fusion::Recovery>,
     ) -> Result<String> {
         let (source, p) = selection;
+        let prompt = input.prompt;
+        let compact = input.action == Action::Compact;
         let services = self.services.clone();
         let (catalog, client, adapter, mode) = match source {
             Source::ChatGpt => {
@@ -435,11 +671,10 @@ impl Conversation {
         }
         #[cfg(not(feature = "fusion-preview"))]
         let follow_up = false;
-        if !follow_up
-            && self.native.as_ref().is_none_or(|(k, s)| {
-                *k != key || self.record.history.native_session.as_deref() != Some(s.id().as_str())
-            })
-        {
+        let warm = self.native.as_ref().is_some_and(|(k, s)| {
+            *k == key && self.record.history.native_session.as_deref() == Some(s.id().as_str())
+        });
+        if !follow_up && !warm {
             if let Some((_, s)) = self.native.take() {
                 let _ = s.disconnect().await;
             }
@@ -475,7 +710,6 @@ impl Conversation {
             self.native = Some((key, session));
         }
         let (_, session) = self.native.as_ref().context("Copilot 尚未就绪")?;
-        self.record.history.agent_owner = Some(catalog.account.clone());
         #[cfg(feature = "fusion-preview")]
         let route = if adapter.is_some() && crate::fusion::tier(model).is_some() {
             let models = &services.plans.get().context("ChatGPT 目录不可用")?.0.models;
@@ -483,11 +717,24 @@ impl Conversation {
                 p,
                 models,
                 prompt,
+                compact,
                 &self.record.history,
                 events.clone(),
                 recovery,
             )?;
-            f.configure(session).await?;
+            if let Err(error) = f
+                .configure(session, &mut self.retracted_before_switch)
+                .await
+            {
+                if warm
+                    && !follow_up
+                    && !self.dispatch_started
+                    && error.is::<crate::fusion::ModelReadRejected>()
+                {
+                    return Err(BeforeDispatchRejected(error).into());
+                }
+                return Err(error);
+            }
             Some(Arc::new(f))
         } else {
             None
@@ -502,21 +749,32 @@ impl Conversation {
         let buffered = false;
         if let Some(adapter) = adapter {
             let router = services.plans.get().context("请先连接 ChatGPT")?.1.clone();
-            self.lease = Some(adapter.bind(
-                session.id().as_str(),
-                crate::adapter::Binding {
-                    conversation: &self.record.id,
-                    profile: p,
-                    router,
-                    events: events.clone(),
-                    previous: self.branch.prefix.clone(),
-                    #[cfg(feature = "fusion-preview")]
-                    fusion: route.clone(),
-                },
-            )?);
+            self.lease = Some(
+                adapter
+                    .bind(
+                        session.id().as_str(),
+                        crate::adapter::Binding {
+                            conversation: &self.record.id,
+                            profile: p,
+                            router,
+                            events: events.clone(),
+                            previous: self.branch.prefix.clone(),
+                            #[cfg(feature = "fusion-preview")]
+                            fusion: route.clone(),
+                        },
+                    )
+                    .map_err(BeforeDispatchRejected)?,
+            );
         }
+        // 在首次派发前取消没有写入 SDK 消息；重排时不能重置这一标记。
+        self.dispatch_started = true;
+        #[cfg(feature = "fusion-preview")]
+        {
+            self.review_offer = None;
+        }
+        self.record.history.agent_owner = Some(catalog.account.clone());
         let mut rx = session.subscribe();
-        if prompt.trim() == "/compact" {
+        if compact {
             let _ = events.send(Event::Activity("Copilot 正在压缩上下文".into()));
             self.record.native_usage = None;
             let compact = async { session.rpc().history().compact().await };
@@ -561,14 +819,20 @@ impl Conversation {
         // Keep Copilot's own correlated completion (including tools and
         // background work). A long productive turn has no wall-clock cap.
         // User cancellation and the transport idle timeout remain independent.
-        let message = MessageOptions::new(prompt)
+        let mut message = MessageOptions::new(prompt)
             .with_wait_timeout(Duration::MAX)
             .with_attachments(attachments);
         #[cfg(feature = "fusion-preview")]
-        let message = match &route {
-            Some(fusion) => fusion.prepare_message(message),
-            None => message,
-        };
+        if let Some(fusion) = &route {
+            message = fusion.prepare_message(message);
+        }
+        if let Some(lease) = &mut self.lease {
+            if let Some(tag) = &message.client_turn_id {
+                lease.client_turn_id.clone_from(tag);
+            } else {
+                message = message.with_client_turn_id(&lease.client_turn_id);
+            }
+        }
         let request = async {
             #[cfg(feature = "fusion-preview")]
             if let Some(f) = &route {
@@ -622,7 +886,7 @@ impl Conversation {
                         "assistant.message_delta" if root && !buffered=>{
                             if let Some(text)=data["deltaContent"].as_str().filter(|s|!s.is_empty()){
                                 turn.answer.push_str(text);
-                                let _=events.send(Event::Text(text.to_owned()));
+                                self.delivered_text=events.send(Event::Text(text.to_owned())).is_ok();
                             }
                         }
                         "assistant.message" if root=>last_message=data["content"].as_str().unwrap_or_default().to_string(),
@@ -649,12 +913,14 @@ impl Conversation {
                         }
                         "tool.execution_start"=>{
                             inputs.remove(&id);
-                            calls.insert(id.clone(),Instant::now());
+                            calls.insert(id.clone(),(Instant::now(),root));
                             let _=events.send(Event::ToolStart{id,name:data["toolName"].as_str().unwrap_or("Copilot").into()});
                         }
                         "tool.execution_complete"=>{
                             if buffered && !id.is_empty(){completed_calls.insert(id.clone());}
-                            let ms=calls.remove(&id).map(|s|s.elapsed().as_millis() as u64).unwrap_or(0);
+                            let started=calls.remove(&id);
+                            self.completed_tool|=root && !id.is_empty() && data["success"]==true && matches!(started,Some((_,true)));
+                            let ms=started.map(|(s,_)|s.elapsed().as_millis() as u64).unwrap_or(0);
                             turn.tool_ms+=ms;
                             let _=events.send(Event::ToolEnd{id,ok:data["success"]==true,ms});
                         }
@@ -726,7 +992,7 @@ impl Conversation {
                 return Err(NoReply.into());
             }
             if !buffered {
-                let _ = events.send(Event::Text(turn.answer.clone()));
+                self.delivered_text = events.send(Event::Text(turn.answer.clone())).is_ok();
             }
         }
         update_context(session, &mut self.record).await;

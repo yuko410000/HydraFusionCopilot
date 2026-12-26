@@ -1,7 +1,7 @@
 use crate::catalog::{Model, Profile};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 pub(super) const FUSION: &str = "hydra-gpt-fusion";
 
@@ -24,6 +24,32 @@ pub(super) fn needs_restored_tier(params: &Value) -> bool {
 #[derive(Clone)]
 pub(super) struct Catalog(pub Arc<[Model]>);
 
+fn native(row: &Value) -> bool {
+    row["customModel"].is_null()
+        && row["custom_model"].is_null()
+        && matches!(
+            row["provider"]["type"].as_str(),
+            None | Some("copilot" | "capi")
+        )
+}
+
+fn intersect_efforts(row: &mut Value, model: &Model, fields: &[&str]) {
+    for field in fields {
+        if let Some(efforts) = row.pointer_mut(field).and_then(Value::as_array_mut) {
+            efforts.retain(|item| model.efforts.iter().any(|e| item == e));
+        }
+    }
+    if let Some(default) = row["defaultReasoningEffort"].as_str()
+        && fields
+            .iter()
+            .find_map(|field| row.pointer(field).and_then(Value::as_array))
+            .is_some_and(|levels| !levels.iter().any(|item| item == default))
+        && let Some(fields) = row.as_object_mut()
+    {
+        fields.remove("defaultReasoningEffort");
+    }
+}
+
 impl Catalog {
     pub fn find(&self, id: &str) -> Result<&Model> {
         self.0
@@ -37,14 +63,6 @@ impl Catalog {
         let rows = result[key]
             .as_array_mut()
             .context("Copilot 模型目录格式无效")?;
-        let native = |row: &Value| {
-            row["customModel"].is_null()
-                && row["custom_model"].is_null()
-                && matches!(
-                    row["provider"]["type"].as_str(),
-                    None | Some("copilot" | "capi")
-                )
-        };
         rows.retain(|row| {
             row["id"].as_str().is_none_or(|id| {
                 !native(row) || !is_gpt(id) || self.0.iter().any(|model| model.slug == id)
@@ -81,14 +99,21 @@ impl Catalog {
                     *value = window.into();
                 }
             }
-            for field in [
-                "/supportedReasoningEfforts",
-                "/capabilities/supports/reasoning_effort",
-            ] {
-                if let Some(efforts) = row.pointer_mut(field).and_then(Value::as_array_mut) {
-                    efforts.retain(|item| model.efforts.iter().any(|e| item == e));
-                }
+            if !model.vision
+                && let Some(vision) = row
+                    .pointer_mut("/capabilities/supports/vision")
+                    .filter(|v| **v == true)
+            {
+                *vision = false.into();
             }
+            intersect_efforts(
+                row,
+                model,
+                &[
+                    "/supportedReasoningEfforts",
+                    "/capabilities/supports/reasoning_effort",
+                ],
+            );
             if row["utility"] == true
                 || row["model_picker_enabled"] == false
                 || row["capabilities"]["supports"]["tool_calls"] == false
@@ -165,6 +190,33 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+
+    pub fn native_ids(&self, result: &Value) -> HashSet<String> {
+        result["list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| native(row))
+            .filter_map(|row| row["id"].as_str())
+            .filter(|id| is_gpt(id) && self.0.iter().any(|m| m.slug == *id))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn selection_policy(&self, result: &mut Value, known: &HashSet<String>) {
+        if result["ready"] != true {
+            return;
+        }
+        for row in result["models"].as_array_mut().into_iter().flatten() {
+            if row["providerId"].is_null()
+                && native(row)
+                && let Some(id) = row["modelId"].as_str().filter(|id| known.contains(*id))
+                && let Some(model) = self.0.iter().find(|m| m.slug == id)
+            {
+                intersect_efforts(row, model, &["/reasoningEfforts"]);
+            }
+        }
     }
 
     pub fn request(&self, method: &str, params: &mut Value) -> Result<bool> {

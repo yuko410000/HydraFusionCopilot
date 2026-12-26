@@ -340,10 +340,37 @@ impl TurnLink {
         if std::env::var_os("C3_DIAGNOSTICS").is_some() {
             eprintln!("Plan · {transfer}");
         }
-        socket
-            .send_raw_create(text, incremental)
-            .await
-            .map_err(translate)?;
+        if let Err(error) = socket.send_raw_create(text, incremental).await {
+            // Codex 在上传中断后关闭接收队列，但其中可能已有明确的限流或额度拒绝。
+            // 未开始发送的旧帧已由 send_create 排空；策略错误仍优先返回。
+            if matches!(error, ApiError::Stream(_)) {
+                loop {
+                    let frame = match socket.next_raw_event().await {
+                        Ok(frame) => frame,
+                        Err(ApiError::Stream(message)) if message.starts_with("close frame ") => {
+                            let restart = message == "close frame 1012";
+                            let error = translate(ApiError::Stream(message));
+                            if restart {
+                                let detail = error.to_string();
+                                return Err(error.context(crate::router::UploadInterrupted(detail)));
+                            }
+                            return Err(error);
+                        }
+                        Err(_) => break,
+                    };
+                    let Ok(event) = serde_json::from_str::<Value>(&frame) else {
+                        break;
+                    };
+                    if let Some(error) = crate::router::explicit_rejection(&event) {
+                        return Err(error);
+                    }
+                    if matches!(event["type"].as_str(), Some("error" | "response.failed")) {
+                        break;
+                    }
+                }
+            }
+            return Err(translate(error));
+        }
         Ok(Transport::Socket(Box::new(Exchange {
             socket: Some(socket),
             link: self.clone(),
@@ -364,6 +391,268 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
+    impl TurnLink {
+        pub(crate) async fn interrupted_upload(
+            &self,
+            mut b: Value,
+            rejection: Option<Value>,
+            code: Option<u16>,
+        ) -> Result<anyhow::Error> {
+            use tokio::io::AsyncReadExt;
+            use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+            codex_utils_rustls_provider::ensure_rustls_crypto_provider();
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let mut endpoint = provider();
+            endpoint.base_url = format!("http://{}/v1", listener.local_addr()?);
+            let http = Mock::default();
+            let server = async {
+                let mut socket = accept_async(listener.accept().await?.0).await?;
+                // 只收首帧的开头，使发送方仍在分片上传。
+                let mut head = [0; 32];
+                socket.get_mut().read_exact(&mut head).await?;
+                assert_eq!(head[0] & 0x80, 0);
+                if let Some(e) = rejection {
+                    socket.send(Message::text(e.to_string())).await?;
+                }
+                socket
+                    .close(code.map(|code| CloseFrame {
+                        code: code.into(),
+                        reason: "private".into(),
+                    }))
+                    .await?;
+                // 保持 TCP 连接直到客户端收到 Close，避免未读的上传数据导致 RST。
+                Ok::<_, anyhow::Error>(socket)
+            };
+            let client = async {
+                b["input"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"role":"user","content":"x".repeat(8*1024*1024)}));
+                let prefix = Prefix::new(&b);
+                let error = self
+                    .request(endpoint.clone(), http.clone(), auth(), b, &prefix)
+                    .await
+                    .err()
+                    .context("上传未被中断")?;
+                assert_eq!(http.calls.load(Ordering::SeqCst), 0);
+                Ok::<_, anyhow::Error>(error)
+            };
+            let (_, error) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::try_join!(server, client)
+            })
+            .await??;
+            Ok(error)
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_upload_preserves_only_confirmed_quota_errors() -> Result<()> {
+        use crate::{metrics::LIMIT, router::Router, support::Fake};
+        for (reason, code) in [
+            (None, None),
+            (Some(LIMIT), Some(1012u16)),
+            (None, Some(1009)),
+            (None, Some(1012)),
+            (Some("rate_limit_exceeded"), Some(1009)),
+        ] {
+            let rejection = reason.map(|reason| {
+                let mut e = json!({"type":"error","error":{"code":reason,"message":"private"}});
+                if reason != LIMIT {
+                    e["status"] = 429.into();
+                }
+                e
+            });
+            let router = Router::new("offline", Some(Arc::new(Fake::default())), 2);
+            router.reserve()?;
+            let error = TurnLink::default()
+                .interrupted_upload(body(), rejection, code)
+                .await?;
+            router.note_failure(&error.to_string());
+            assert!(!error.to_string().contains("private"));
+            assert_eq!(
+                router.available().is_err(),
+                reason == Some(LIMIT),
+                "{error}"
+            );
+            if let Some(reason) = reason {
+                assert_eq!(crate::router::upstream_status(&error), Some(429), "{error}");
+                assert!(error.to_string().contains(reason));
+            }
+            if let Some(code) = code
+                && reason.is_none()
+            {
+                assert!(
+                    error.to_string().contains(&format!("状态码 {code}")),
+                    "{error}"
+                );
+            }
+            assert_eq!(router.counts().0, 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_response_before_upload_close_is_not_a_transport_break() -> Result<()> {
+        use crate::{
+            metrics::LIMIT,
+            router::{Router, UploadInterrupted, upstream_status},
+            support::Fake,
+        };
+        for (reason, status) in [
+            ("rate_limit_exceeded", 429),
+            ("slow_down", 429),
+            ("unknown_error", 502),
+            (LIMIT, 429),
+        ] {
+            let frame = json!({"type":"response.failed","response":{"id":"r","status":"failed","error":{
+                "code":reason,"message":"private: rate limit reached","param":"private"}}});
+            let error = TurnLink::default()
+                .interrupted_upload(body(), Some(frame), Some(1012))
+                .await?;
+            assert_eq!(upstream_status(&error), Some(status), "{reason}: {error}");
+            assert!(!error.is::<UploadInterrupted>() && !error.to_string().contains("private"));
+            let router = Router::new("offline", Some(Arc::new(Fake::default())), 2);
+            router.note_failure(&error.to_string());
+            assert_eq!(router.available().is_err(), reason == LIMIT);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mismatched_response_id_cannot_become_a_socket_continuation() -> Result<()> {
+        invalid_continuation(vec![
+            json!({"type":"response.created","response":{"id":"A"}}),
+            json!({"type":"response.completed","response":{"id":"B","status":"completed","output":[{
+                "type":"function_call","call_id":"one","name":"view","arguments":"{}","status":"completed"}]}}),
+        ]).await
+    }
+
+    #[tokio::test]
+    async fn conflicting_tool_namespace_cannot_become_a_socket_continuation() -> Result<()> {
+        invalid_continuation(vec![
+            json!({"type":"response.created","response":{"id":"B"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{
+                "id":"tool","type":"function_call","call_id":"one","name":"view","namespace":"workspace"}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{
+                "id":"tool","type":"function_call","call_id":"one","name":"view","namespace":"functions","arguments":"{}","status":"completed"}}),
+            json!({"type":"response.completed","response":{"id":"B"}}),
+        ]).await
+    }
+
+    #[tokio::test]
+    async fn websocket_failed_distinguishes_context_and_quota() -> Result<()> {
+        for code in ["context_length_exceeded", "insufficient_quota"] {
+            invalid_continuation(vec![
+                json!({"type":"response.failed","response":{"id":"r","status":"failed",
+                "error":{"code":code,"message":"private","param":"private"}}}),
+            ])
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn websocket_usage_limit_without_code_before_close() -> Result<()> {
+        let event = json!({"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"private","plan_type":"private"}});
+        let error = TurnLink::default()
+            .interrupted_upload(body(), Some(event), Some(1012))
+            .await?;
+        assert_eq!(crate::router::upstream_status(&error), Some(429), "{error}");
+        assert!(
+            error.to_string().contains("usage_limit_reached")
+                && !error.to_string().contains("private")
+        );
+        assert!(!error.is::<crate::router::UploadInterrupted>());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn websocket_rate_limit_received_after_upload_is_not_a_quota_pause() -> Result<()> {
+        invalid_continuation(vec![json!({"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"private","plan_type":"private"}})]).await?;
+        invalid_continuation(vec![json!({"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"private","param":"private"}})]).await
+    }
+
+    async fn invalid_continuation(events: Vec<Value>) -> Result<()> {
+        let limited = events.last().is_some_and(|event| event["status"] == 429);
+        let hint =
+            events
+                .last()
+                .and_then(|event| match event["response"]["error"]["code"].as_str() {
+                    Some("context_length_exceeded") => Some("上下文"),
+                    Some("insufficient_quota") => Some("额度"),
+                    _ => None,
+                });
+        use crate::router::{Branch, Router};
+        struct Local(Provider);
+        #[async_trait]
+        impl Inference for Local {
+            async fn open(&self, _: Value) -> Result<StreamBody> {
+                anyhow::bail!("unexpected http")
+            }
+            async fn open_main(
+                &self,
+                request: Value,
+                link: &TurnLink,
+                prefix: &Prefix,
+            ) -> Result<Transport> {
+                link.request(self.0.clone(), Mock::default(), auth(), request, prefix)
+                    .await
+            }
+        }
+        codex_utils_rustls_provider::ensure_rustls_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut endpoint = provider();
+        endpoint.base_url = format!("http://{}/v1", listener.local_addr()?);
+        let link = TurnLink::default();
+        let server = async {
+            let mut socket = accept_async(listener.accept().await?.0).await?;
+            socket.next().await.context("missing create")??;
+            for event in events {
+                socket.send(Message::text(event.to_string())).await?;
+            }
+            Ok::<_, anyhow::Error>(socket)
+        };
+        let client = async {
+            let router = Router::new("test", Some(Arc::new(Local(endpoint))), 2);
+            let profile = crate::support::models()?[0].profile("auto", "auto")?;
+            let prepared = router.prepare(
+                &profile,
+                "one",
+                json!({"model":profile.selected.model,"input":"hello","stream":true}),
+                &Branch {
+                    name: "main".into(),
+                    ..Default::default()
+                },
+            )?;
+            router.reserve()?;
+            let mut download = prepared.open_for(Some(&link)).await?;
+            let result = download.read_response().await;
+            assert!(!matches!(&*link.0.lock(),State::Ready(ready) if ready.previous.id=="B"));
+            assert!(result.is_err() && !download.monitor.complete());
+            if let Some(hint) = hint {
+                let error = result.as_ref().unwrap_err();
+                assert!(error.to_string().contains(hint) && !error.to_string().contains("private"));
+                assert!(!error.is::<crate::router::StreamInterrupted>());
+                router.note_failure(&error.to_string());
+                router.available()?;
+            }
+            if limited {
+                let error = result.unwrap_err();
+                assert_eq!(crate::router::upstream_status(&error), Some(429));
+                assert!(!error.to_string().contains("private"));
+                router.note_failure(&error.to_string());
+                router.available()?;
+                assert_eq!(router.counts().0, 1);
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn codex_socket_reuses_only_its_own_id_and_never_replays_a_broken_stream() -> Result<()> {
         codex_utils_rustls_provider::ensure_rustls_crypto_provider();
@@ -374,7 +663,7 @@ mod tests {
         let link = TurnLink::default();
         let call = |n| json!({"type":"function_call","call_id":format!("c{n}"),"name":"view","arguments":"{}","status":"completed"});
         let server = async {
-            for first in [0, 2] {
+            for first in [0, 2, 4] {
                 let mut socket = accept_async(listener.accept().await?.0).await?;
                 for n in first..first + 2 {
                     let request = socket.next().await.context("no frame")??;
@@ -388,11 +677,32 @@ mod tests {
                         ensure!(data["input"].as_array().unwrap().len() == 1);
                         ensure!(data["input"][0]["call_id"] == format!("c{first}"));
                     }
-                    if n == 3 {
+                    if n == 5 {
                         socket.close(None).await?;
                         break;
                     }
-                    let response = json!({"type":"response.completed","response":{"id":format!("r{n}"),"status":"completed","output":[call(n)]}});
+                    if n >= 3 {
+                        let response = json!({"type":"response.completed","response":{"id":format!("r{n}"),"status":"completed","output":[call(n)]}});
+                        socket.send(Message::text(response.to_string())).await?;
+                        continue;
+                    }
+                    let mut item = call(n);
+                    item["id"] = "tool".into();
+                    for kind in ["response.output_item.added", "response.output_item.done"] {
+                        socket
+                            .send(Message::text(
+                                json!({"type":kind,"output_index":0,"item":item}).to_string(),
+                            ))
+                            .await?;
+                    }
+                    let mut response = json!({"type":"response.completed","response":{"id":format!("r{n}"),"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}});
+                    match n {
+                        0 => response["response"]["usage_metadata"] = json!({"amount":"0.125"}),
+                        1 => {
+                            response["response"]["input_transformations"] = json!([{"type":"reasoning","id":"rs-1","action":"removed","reason":"prefix_mismatch"}])
+                        }
+                        _ => response["response"]["input_transformations"] = json!([]),
+                    };
                     socket
                         .send(Message::Text(response.to_string().into()))
                         .await?;
@@ -402,9 +712,9 @@ mod tests {
         };
         let client = async {
             let mut b = body();
-            for n in 0..4 {
-                if n == 2 {
-                    b["input"][0]["content"] = json!("changed after compaction");
+            for n in 0..6 {
+                if n == 2 || n == 4 {
+                    b["input"][0]["content"] = json!(format!("changed after compaction {n}"));
                 }
                 let mut stream = link
                     .request(
@@ -418,16 +728,107 @@ mod tests {
                 let transfer = stream.transfer().context("unexpected HTTP fallback")?;
                 ensure!(transfer.incremental == (n % 2 == 1));
                 let frame = stream.next().await.context("stream ended")?;
-                if n == 3 {
-                    ensure!(frame.is_err() && matches!(*link.0.lock(), State::Sending));
+                if n == 5 {
+                    ensure!(
+                        frame
+                            .unwrap_err()
+                            .to_string()
+                            .contains("Close 帧，无状态码")
+                    );
+                    ensure!(matches!(*link.0.lock(), State::Sending));
                     break;
                 }
-                let data: Value = serde_json::from_str(&frame?)?;
+                let mut data: Value = serde_json::from_str(&frame?)?;
+                if n < 3 {
+                    let mut output = crate::wire::CompletedOutput::default();
+                    output.complete_envelope(&mut data)?;
+                    for _ in 0..2 {
+                        data =
+                            serde_json::from_str(&stream.next().await.context("missing output")??)?;
+                        output.complete_envelope(&mut data)?;
+                    }
+                    assert_eq!(data["response"]["usage"]["total_tokens"], 3);
+                }
+                assert_eq!(data["response"]["output"][0]["call_id"], format!("c{n}"));
+                if n == 0 {
+                    assert_eq!(data["response"]["usage_metadata"]["amount"], "0.125");
+                }
                 stream.complete(&data["response"]);
                 b["input"].as_array_mut().unwrap().extend([
                     call(n),
                     json!({"type":"function_call_output","call_id":format!("c{n}"),"output":"ok"}),
                 ]);
+            }
+            ensure!(http.calls.load(Ordering::SeqCst) == 0);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn independent_sockets_report_close_binary_and_eof_without_replay() -> Result<()> {
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+        codex_utils_rustls_provider::ensure_rustls_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut endpoint = provider();
+        endpoint.base_url = format!("http://{}/v1", listener.local_addr()?);
+        let http = Mock::default();
+        let delta = r#"{"type":"response.output_text.delta","delta":"ok"}"#;
+        let done = r#"{"type":"response.completed","response":{"status":"completed"}}"#;
+        let server = async {
+            for n in 0..3 {
+                let mut first = accept_async(listener.accept().await?.0).await?;
+                first.next().await.context("missing first request")??;
+                let mut second = accept_async(listener.accept().await?.0).await?;
+                second.next().await.context("missing second request")??;
+                first.send(Message::text(delta)).await?;
+                second.send(Message::text(delta)).await?;
+                match n {
+                    0 => {
+                        first
+                            .close(Some(CloseFrame {
+                                code: CloseCode::Restart,
+                                reason: "private detail".into(),
+                            }))
+                            .await?
+                    }
+                    1 => first.send(Message::Binary(vec![1u8].into())).await?,
+                    _ => (),
+                }
+                drop(first);
+                second.send(Message::text(done)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async {
+            for cause in ["状态码 1012", "二进制帧", "未收到 Close 帧"] {
+                let open = |branch| {
+                    let mut request = body();
+                    request["prompt_cache_key"] =
+                        crate::wire::cache_key("test", "one", branch).into();
+                    let endpoint = endpoint.clone();
+                    let http = http.clone();
+                    async move {
+                        let prefix = Prefix::new(&request);
+                        TurnLink::default()
+                            .request(endpoint, http, auth(), request, &prefix)
+                            .await
+                    }
+                };
+                let mut first = open("main").await?;
+                let mut second = open("compaction").await?;
+                assert_eq!(first.next().await.unwrap()?, delta);
+                assert_eq!(second.next().await.unwrap()?, delta);
+                let err = first.next().await.unwrap().unwrap_err().to_string();
+                ensure!(
+                    err.contains(cause) && !err.contains("private detail"),
+                    "{err}"
+                );
+                assert_eq!(second.next().await.unwrap()?, done);
             }
             ensure!(http.calls.load(Ordering::SeqCst) == 0);
             Ok::<_, anyhow::Error>(())

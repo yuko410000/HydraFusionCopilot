@@ -12,7 +12,7 @@ use crate::{
     events::Event,
     storage::Record,
 };
-use ahp::ahp_types::state::ChatState;
+use ahp::ahp_types::state::{ChatState, SessionActiveClient};
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -27,6 +27,9 @@ use uuid::Uuid;
 
 const ROOT: &str = "ahp-root://";
 const PROVIDER: &str = "hydra-fusion-copilot";
+const MAX_IMAGES: usize = 4;
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ENCODED_IMAGE: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 fn now() -> String {
     jiff::Timestamp::now().to_string()
 }
@@ -61,10 +64,15 @@ type Channel = broadcast::Sender<Arc<Value>>;
 struct Store {
     seq: u64,
     rooms: HashMap<String, Room>,
+    connections: HashMap<String, usize>,
     restricted: bool,
 }
 struct Room {
     chat: ChatState,
+    active_clients: Vec<SessionActiveClient>,
+    subscribers: HashMap<String, usize>,
+    independent_title: bool,
+    seeded_draft: bool,
     meta: Value,
     summary: Value,
     approval: approvals::Approval,
@@ -78,8 +86,9 @@ struct Room {
 struct Active {
     id: String,
     cancel: CancellationToken,
+    cancellation: Option<(Value, Value)>,
     approvals: HashMap<String, oneshot::Sender<bool>>,
-    inputs: HashMap<String, oneshot::Sender<Option<String>>>,
+    inputs: HashMap<String, io::PendingInput>,
 }
 pub struct Host {
     services: Arc<Services>,
@@ -88,6 +97,8 @@ pub struct Host {
     channel: Channel,
     integration: Integration,
     stop: CancellationToken,
+    #[cfg(all(test, windows))]
+    login_fixture: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 impl Host {
@@ -101,6 +112,8 @@ impl Host {
             channel: broadcast::channel(2048).0,
             integration,
             stop: CancellationToken::new(),
+            #[cfg(all(test, windows))]
+            login_fixture: Default::default(),
         });
         host.restore()?;
         Ok(host)
@@ -161,12 +174,16 @@ impl Host {
             json!({"jsonrpc":"2.0","method":method,"params":params}),
         ));
     }
-    fn root(&self) -> Value {
-        json!({"agents":self.agents(),"activeSessions":self.store.lock().rooms.len()})
+    fn root_snapshot(&self, read_agents: impl FnOnce() -> Value) -> Value {
+        // 先取序号，目录读取期间发布的更新必须仍能通过订阅过滤。
+        let store = self.store.lock();
+        let (seq, active) = (store.seq, store.rooms.len());
+        drop(store);
+        json!({"resource":ROOT,"fromSeq":seq,"state":{"agents":read_agents(),"activeSessions":active}})
     }
     fn publish_agents(&self) {
-        let agents = self.agents();
         let mut store = self.store.lock();
+        let agents = self.agents();
         store.seq += 1;
         self.notify("action",json!({"channel":ROOT,"serverSeq":store.seq,"action":{"type":"root/agentsChanged","agents":agents}}));
     }

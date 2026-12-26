@@ -18,6 +18,8 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use copilot_sdk::Client;
 pub use run::Conversation;
+pub(crate) use run::TurnInput;
+#[cfg(test)]
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -129,6 +131,10 @@ impl Services {
             Source::Copilot => self.github.get().map(|(c, _)| c),
         }
     }
+    #[cfg(all(test, windows))]
+    pub(crate) fn plan_slot(&self) -> &OnceCell<(Catalog, Arc<Router>)> {
+        &self.plans
+    }
     pub fn router(&self) -> Option<&Router> {
         self.plans.get().map(|(_, r)| r.as_ref())
     }
@@ -167,6 +173,33 @@ impl Services {
         );
         Ok(agent)
     }
+    pub(crate) fn filter_plan_models(
+        &self,
+        models: &mut Vec<Model>,
+        native: &[Model],
+    ) -> Result<()> {
+        models.retain_mut(|m| {
+            let Some(native) = native.iter().find(|other| other.slug == m.slug) else {
+                return false;
+            };
+            m.vision &= native.vision;
+            m.efforts.retain(|e| native.efforts.contains(e));
+            true
+        });
+        for id in &self.filter {
+            catalog::find(models, id)?;
+        }
+        models.retain(|m| {
+            m.tools
+                && (!self.vision || m.vision)
+                && (self.filter.is_empty() || self.filter.contains(&m.slug))
+        });
+        ensure!(
+            !models.is_empty(),
+            "ChatGPT 订阅和 Copilot Runtime 没有满足当前要求的共同模型"
+        );
+        Ok(())
+    }
     pub async fn catalog(&self, source: Source) -> Result<&Catalog> {
         match source {
             Source::ChatGpt => {
@@ -178,31 +211,7 @@ impl Services {
                         let account = plan.account().to_string();
                         let (mut models, agent) =
                             tokio::try_join!(plan.models(), self.plan_runtime())?;
-                        models.retain_mut(|m| {
-                            let Some(native) = agent
-                                .catalog
-                                .models
-                                .iter()
-                                .find(|other| other.slug == m.slug)
-                            else {
-                                return false;
-                            };
-                            m.vision &= native.vision;
-                            m.efforts.retain(|e| native.efforts.contains(e));
-                            true
-                        });
-                        for id in &self.filter {
-                            catalog::find(&models, id)?;
-                        }
-                        models.retain(|m| {
-                            m.tools
-                                && (!self.vision || m.vision)
-                                && (self.filter.is_empty() || self.filter.contains(&m.slug))
-                        });
-                        ensure!(
-                            !models.is_empty(),
-                            "ChatGPT 订阅和 Copilot Runtime 没有满足当前要求的共同模型"
-                        );
+                        self.filter_plan_models(&mut models, &agent.catalog.models)?;
                         #[cfg(feature = "fusion-preview")]
                         if self.filter.is_empty()
                             && !self.vision
@@ -269,20 +278,25 @@ impl Services {
         out.sort_by_key(|r| std::cmp::Reverse(r.updated));
         Ok(out)
     }
-    pub fn selected(&self, r: &Record) -> Result<(Source, Profile)> {
+    pub(crate) fn owner(&self, r: &Record) -> Result<(Source, &Catalog)> {
         let provider = Source::parse(&r.provider)?;
         let cat = self.ready(provider).context("所选订阅未连接，请先登录")?;
+        let account = match provider {
+            Source::ChatGpt => &r.plan_account,
+            Source::Copilot => &r.github_account,
+        };
+        ensure!(
+            account.as_ref() == Some(&cat.account),
+            "{} 账号已改变，不能跨账号恢复",
+            provider.title()
+        );
+        Ok((provider, cat))
+    }
+    pub fn selected(&self, r: &Record) -> Result<(Source, Profile)> {
+        let (provider, cat) = self.owner(r)?;
         let s = if provider == Source::ChatGpt {
-            ensure!(
-                r.plan_account.as_ref() == Some(&cat.account),
-                "ChatGPT 账号已改变，不能跨账号恢复"
-            );
             r.selection.clone()
         } else {
-            ensure!(
-                r.github_account.as_ref() == Some(&cat.account),
-                "GitHub 账号已改变，不能跨账号恢复"
-            );
             let model = r.github_model.clone().context("GitHub 模型未选择")?;
             Selection {
                 context: catalog::find(&cat.models, &model)?.window,
@@ -327,6 +341,7 @@ impl Services {
         }
         *existing = Some(cat.account.clone());
         r.provider = source.id().into();
+        r.history.interrupted_tool_session = None;
         r.confirmed_budget = None;
         r.native_context = None;
         r.native_usage = None;
@@ -406,7 +421,7 @@ async fn native_catalog(client: &Client) -> Result<Catalog> {
         let window = read("max_context_window_tokens").or_else(|| {
             read("max_prompt_tokens").map(|p| p.saturating_add(max_output.unwrap_or(0)))
         });
-        if supports["tool_calls"] == Value::Bool(false) {
+        if m.capabilities.supports.as_ref().and_then(|s| s.tool_calls) == Some(false) {
             continue;
         }
         let vision = supports["vision"] == true;

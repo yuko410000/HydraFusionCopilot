@@ -164,8 +164,9 @@ impl Controls {
             options.tools = options.tools.with_available_tools(tools.clone());
         }
         if let Some(path) = &self.integration.mcp {
+            let bytes = std::fs::read(path).context("无法读取 MCP 配置")?;
             let mut config: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(path).context("无法读取 MCP 配置")?)
+                serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
                     .map_err(|_| anyhow::anyhow!("MCP 配置不是有效的 JSON"))?;
             let servers = config
                 .as_object_mut()
@@ -212,10 +213,10 @@ impl Controls {
         };
         let session = result.map_err(|e| {
             let msg = e.to_string().to_ascii_lowercase();
-            if msg.contains("reasoning") || msg.contains("effort") {
-                anyhow::anyhow!("当前 Copilot 模型不接受这个思考档位，请选择自动")
-            } else if e.is_transport_failure() {
+            if e.is_transport_failure() {
                 anyhow::anyhow!("Copilot Runtime 连接中断，无法建立会话")
+            } else if p.effort.is_some() && (msg.contains("reasoning") || msg.contains("effort")) {
+                anyhow::anyhow!("当前 Copilot 模型不接受这个思考档位，请选择自动")
             } else {
                 anyhow::anyhow!("无法建立 Copilot 会话，请检查模型和本地 Runtime 状态")
             }

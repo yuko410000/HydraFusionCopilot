@@ -118,6 +118,26 @@ impl Auth {
     fn account_lock(&self) -> Result<fs::File> {
         lock(&self.path().with_extension("lock"))
     }
+    async fn refresh_lock(&self) -> Result<fs::File> {
+        // 刷新和身份复核分别最多等待 35 秒和 20 秒。仅竞争锁时等待，不改变会话锁语义。
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                match self.account_lock() {
+                    Err(e)
+                        if matches!(
+                            e.downcast_ref::<fs::TryLockError>(),
+                            Some(fs::TryLockError::WouldBlock)
+                        ) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
+        .await
+        .context("等待其他进程更新 ChatGPT 授权超时，请稍后重试")?
+    }
     fn read(&self) -> Result<Registration> {
         let path = self.path();
         if !path.try_exists()? {
@@ -191,7 +211,7 @@ impl Auth {
         if reg.active()?.expires <= now() + 90 {
             // Serialize token rotation across independent CLI processes. Re-read
             // inside the lock to use another process's newly saved refresh token.
-            let _lock = self.account_lock()?;
+            let _lock = self.refresh_lock().await?;
             reg = self.read()?;
             ensure!(reg.key() == account, "授权已切换");
             let old = reg.active()?;

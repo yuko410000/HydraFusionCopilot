@@ -32,6 +32,8 @@ pub(crate) struct Adapter {
     active: Mutex<HashMap<String, Arc<Active>>>,
     #[cfg(test)]
     pub(crate) test_sessions: Mutex<HashSet<String>>,
+    #[cfg(all(test, feature = "fusion-preview"))]
+    pub(crate) route_fixture: Option<Arc<dyn CopilotRequestHandler>>,
 }
 struct Active {
     #[cfg(feature = "fusion-preview")]
@@ -44,6 +46,10 @@ struct Active {
     stop: CancellationToken,
     state: Mutex<Stats>,
 }
+#[derive(Debug, thiserror::Error)]
+#[error("主答已完成，但 Copilot 后台摘要未完成 · response.incomplete")]
+pub(crate) struct IncompleteSummary;
+
 #[derive(Default)]
 struct Stats {
     final_text: Option<bool>,
@@ -55,9 +61,15 @@ struct Stats {
     prefix: Option<Prefix>,
     failed: Option<anyhow::Error>,
 }
+impl Stats {
+    fn complete(&self) -> bool {
+        self.submitted == self.reports.len() && self.reports.iter().all(|r| !r.incomplete)
+    }
+}
 pub(crate) struct Lease {
     adapter: Arc<Adapter>,
     id: String,
+    pub(crate) client_turn_id: String,
     active: Arc<Active>,
 }
 impl Drop for Lease {
@@ -77,7 +89,7 @@ impl Lease {
         if state.failed.is_some()
             || self.active.stop.is_cancelled()
             || (state.submitted > 0 && state.final_text != Some(true))
-            || state.submitted != state.reports.len()
+            || !state.complete()
         {
             return None;
         }
@@ -85,7 +97,7 @@ impl Lease {
     }
     pub(crate) fn finish(self, turn: &mut Turn, branch: &mut Branch) -> Result<Option<bool>> {
         let mut state = self.active.state.lock();
-        let complete = state.submitted == state.reports.len();
+        let complete = state.complete();
         turn.submitted += state.submitted;
         turn.reports.append(&mut state.reports);
         branch.prefix = state.prefix.take();
@@ -106,6 +118,9 @@ impl Lease {
                 return Ok(None);
             }
             fusion.finish(phases)?;
+            if complete && state.final_text == Some(false) && fusion.completed_single() {
+                return Ok(Some(false));
+            }
             ensure!(
                 complete && state.final_text == Some(true),
                 "Fusion 未完整返回最终回答"
@@ -157,6 +172,7 @@ impl Adapter {
         Ok(Lease {
             adapter: self.clone(),
             id: id.into(),
+            client_turn_id: uuid::Uuid::new_v4().to_string(),
             active,
         })
     }
@@ -430,23 +446,17 @@ impl Active {
                     _=cancel.cancelled()=>{self.fail(anyhow::anyhow!("Copilot 已中止流式传输"));break},
                     value=input.read(&self.events, name=="main")=>value
                 };
-                let chunk=match next{
-                    Ok(v)=>v,
-                    Err(e)=>{
-                        self.fail(e);
-                        yield Err(CopilotRequestError::message("Subscription stream interrupted"));
-                        break
-                    }
-                };
                 let complete=input.monitor.complete();
-                if complete{
+                let partial = input.monitor.report.incomplete
+                    && input.monitor.report.tokens != Default::default();
+                if complete || partial {
                     let report=input.monitor.report.clone();
                     if std::env::var_os("C3_DIAGNOSTICS").is_some(){
                         eprintln!("Plan · main={} final={} · {report}",name=="main",input.monitor.has_answer());
                     }
                     {
                         let mut state=self.state.lock();
-                        if name=="main"{
+                        if complete && name=="main"{
                             state.prefix=Some(input.prefix.clone());
                             state.final_text=Some(input.monitor.has_answer());
                         }
@@ -454,12 +464,212 @@ impl Active {
                     }
                     let _=self.events.send(Event::Usage{session:session.clone(),main:name=="main",report:Box::new(report)});
                 }
-                if let Some(chunk)=chunk{yield Ok(chunk);}
+                match next {
+                    Ok(Some(chunk)) => yield Ok(chunk),
+                    Ok(None) => break,
+                    Err(e) => {
+                        if name=="compaction" && input.confirmed_incomplete()
+                            && self.state.lock().final_text==Some(true) {
+                            self.fail(e.context(IncompleteSummary));
+                        } else {
+                            self.fail(e);
+                        }
+                        yield Err(CopilotRequestError::message("Subscription stream interrupted"));
+                        break
+                    }
+                }
                 if complete{break}
             }
         };
         CopilotHttpResponse::new(200, None, headers, Box::pin(stream))
     }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_keeps_an_incomplete_report_before_a_concurrent_completion() -> Result<()> {
+    use crate::{
+        router::{Inference, StreamBody},
+        storage::Record,
+        support::models,
+    };
+    use copilot_sdk::test_support::http_handler_inputs;
+    use futures::TryStreamExt;
+    use serde_json::json;
+    use tokio::sync::oneshot;
+    struct Concurrent {
+        gate: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+    #[async_trait::async_trait]
+    impl Inference for Concurrent {
+        async fn open(&self, body: Value) -> Result<StreamBody> {
+            if body["prompt_cache_key"] == crate::wire::cache_key("test", "case", "compaction") {
+                return Ok(Box::pin(futures::stream::iter([
+                    Ok(json!({"type":"response.created","response":{"id":"s","output":[]}}).to_string()),
+                    Ok(json!({"type":"response.incomplete","response":{"id":"s","status":"incomplete","usage":{"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":25}}}}).to_string()),
+                ])));
+            }
+            let (started, release) = self.gate.lock().take().unwrap();
+            Ok(Box::pin(futures::stream::once(async move {
+                // 主流已经进入读帧，等待并发摘要先结算；不向已取消的会话再发请求。
+                started.send(()).unwrap();
+                release.recv_timeout(std::time::Duration::from_secs(3))?;
+                Ok(json!({"type":"response.completed","response":{"id":"m","status":"completed","output":[],"usage":{"input_tokens":200,"output_tokens":30,"input_tokens_details":{"cached_tokens":150}}}}).to_string())
+            })))
+        }
+    }
+    let (tx, rx) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let profile = models()?[0].profile("128k", "low")?;
+    let source = Arc::new(Concurrent {
+        gate: Mutex::new(Some((tx, held))),
+    });
+    let router = Arc::new(Router::new("test", Some(source), 2));
+    let adapter = Arc::new(Adapter::default());
+    let lease = adapter.bind(
+        "session",
+        Binding {
+            conversation: "case",
+            profile: &profile,
+            router,
+            events: crate::events::channel().0,
+            previous: None,
+            #[cfg(feature = "fusion-preview")]
+            fusion: None,
+        },
+    )?;
+    let request = |name: &str| {
+        let (r, mut ctx) = http_handler_inputs(
+            name,
+            "POST",
+            "https://api.githubcopilot.com/responses",
+            http::HeaderMap::new(),
+            json!({"model":profile.selected.model,"stream":true,"input":name}).to_string(),
+        );
+        ctx.session_id = Some("session".into());
+        ctx.agent_invocation_id = Some(name.into());
+        ctx.interaction_type = Some(name.into());
+        (r, ctx)
+    };
+    let (r, ctx) = request("conversation");
+    let main = adapter.send_request(r, &ctx).await?;
+    let (r, ctx) = request("conversation-compaction");
+    let summary = adapter.send_request(r, &ctx).await?;
+    assert_eq!((main.status, summary.status), (200, 200));
+    let worker = tokio::spawn(main.body.try_collect::<Vec<_>>());
+    tokio::time::timeout(std::time::Duration::from_secs(4), rx).await??;
+    assert!(summary.body.try_collect::<Vec<_>>().await.is_err());
+    release.send(())?;
+    worker.await??;
+    let mut turn = Turn::default();
+    assert!(lease.finish(&mut turn, &mut Branch::default()).is_err());
+    assert_eq!(turn.submitted, 2);
+    assert_eq!(
+        turn.reports
+            .iter()
+            .map(|r| r.incomplete)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+    let mut record = Record::new("test".into(), Default::default(), profile.selected);
+    record.record(turn.submitted, &turn.reports);
+    record.last_reports = turn.reports;
+    let cache = crate::chat::cache(&record);
+    assert!(crate::chat::usage(&record).contains("未完成 · 输入 100"));
+    assert!(cache.contains("累计 · 命中 175 / 300"));
+    assert!(cache.contains("最近未完成请求 · 命中 25 / 100"), "{cache}");
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn incomplete_usage_counts_once_without_a_completed_response() -> Result<()> {
+    use crate::{
+        storage::Record,
+        support::{Answer, Fake, models},
+    };
+    use copilot_sdk::test_support::http_handler_inputs;
+    use futures::TryStreamExt;
+    use serde_json::json;
+    let profile = models()?[0].profile("128k", "low")?;
+    let fake = Arc::new(Fake::default());
+    let router = Arc::new(Router::new("test", Some(fake.clone()), 4));
+    let adapter = Arc::new(Adapter::default());
+    let mut record = Record::new("test".into(), Default::default(), profile.selected.clone());
+    for (reported, id, accepted) in [
+        (true, Some("A"), true),
+        (true, Some("B"), false),
+        (true, None, true),
+        (false, None, false),
+    ] {
+        let mut response = json!({"status":"incomplete"});
+        if let Some(id) = id {
+            response["id"] = id.into();
+        }
+        if reported {
+            response["usage"] = json!({"input_tokens":100,"output_tokens":20});
+        }
+        fake.next([Answer::Frames(vec![
+            json!({"type":"response.created","response":{"id":"A"}}),
+            json!({"type":"response.incomplete","response":response}),
+        ])]);
+        let (events, mut rx) = crate::events::channel();
+        let lease = adapter.bind(
+            "session",
+            Binding {
+                conversation: "test",
+                profile: &profile,
+                router: router.clone(),
+                events,
+                previous: None,
+                #[cfg(feature = "fusion-preview")]
+                fusion: None,
+            },
+        )?;
+        let (req, mut ctx) = http_handler_inputs(
+            "request",
+            "POST",
+            "https://api.githubcopilot.com/responses",
+            http::HeaderMap::new(),
+            serde_json::to_vec(
+                &json!({"model":profile.selected.model,"input":"test","stream":true}),
+            )?,
+        );
+        ctx.session_id = Some("session".into());
+        ctx.agent_invocation_id = Some("turn".into());
+        let reply = adapter.send_request(req, &ctx).await?;
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.try_collect::<Vec<_>>().await.is_err());
+        let mut turn = Turn::default();
+        let mut branch = Branch::default();
+        let error = lease.finish(&mut turn, &mut branch).unwrap_err();
+        if id == Some("B") {
+            assert!(turn.reports.is_empty(), "冲突 ID 用量不应落入报告");
+            assert!(error.is::<crate::wire::ResponseIdConflict>());
+        } else {
+            assert!(error.to_string().contains("response.incomplete"));
+        }
+        assert!(branch.prefix.is_none());
+        record.record(turn.submitted, &turn.reports);
+        assert_eq!(record.responses, 0);
+        assert!(record.last.is_none());
+        let total = record.total.as_ref().context("未计入上游已报告的用量")?;
+        let count = if id.is_none() { 2 } else { 1 };
+        assert_eq!(
+            (total.input, total.output, total.cached),
+            (Some(100 * count), Some(20 * count), None)
+        );
+        let mut updates = 0;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, Event::Usage { .. }) {
+                updates += 1;
+            }
+        }
+        assert_eq!(updates, usize::from(accepted));
+    }
+    assert_eq!(record.requests, 4);
+    assert_eq!(fake.log.lock().len(), 4);
+    Ok(())
 }
 
 pub(crate) fn native(url: &Url) -> bool {
@@ -515,9 +725,15 @@ impl CopilotRequestHandler for Adapter {
                     );
                     let v = serde_json::from_slice(&r.body).context("Fusion 路由格式未知")?;
                     f.begin(&v)?;
-                    let response = forward_http(r)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("无法连接 GitHub Fusion 路由"))?;
+                    #[cfg(test)]
+                    let response = match &self.route_fixture {
+                        Some(fixture) => fixture.send_request(r, ctx).await,
+                        None => forward_http(r).await,
+                    };
+                    #[cfg(not(test))]
+                    let response = forward_http(r).await;
+                    let response =
+                        response.map_err(|_| anyhow::anyhow!("无法连接 GitHub Fusion 路由"))?;
                     f.validate_route(response).await
                 }
                 .await;

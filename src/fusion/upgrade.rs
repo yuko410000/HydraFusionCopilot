@@ -35,7 +35,7 @@ impl ReviewOffer {
         )
     }
 
-    pub fn redeem(self, session: &str, history: &History) -> Result<Recovery> {
+    pub fn redeem(&self, session: &str, history: &History) -> Result<Recovery> {
         let last = history.visible.last().context("没有可复审的回答")?;
         ensure!(
             session == self.session
@@ -54,9 +54,9 @@ impl ReviewOffer {
             original: last.prompt.clone(),
             draft: Some(last.answer.clone()),
             review: None,
-            prior: self.prior,
-            from_model: self.author,
-            upgrade: Some(self.target),
+            prior: self.prior.clone(),
+            from_model: self.author.clone(),
+            upgrade: Some(self.target.clone()),
             alternate: None,
         })
     }
@@ -283,12 +283,30 @@ impl SessionRoute {
         let matched = self.upgrade() == Some((from, target)) && id.is_some_and(|id| !id.is_empty());
         self.state.send_modify(|s| {
             if matched {
-                s.rpc_confirmed = true;
+                s.dispatch_message = id.map(str::to_owned);
             } else {
                 s.stopped = Some("未确认 Fusion 升级派发，已停止".into());
             }
         });
         matched
+    }
+
+    pub(crate) fn escalation_receipt(&self) -> Option<(String, String)> {
+        let state = self.state.borrow();
+        Some((state.dispatch_message.clone()?, state.id.clone()?))
+    }
+
+    pub(crate) fn rejected_review(&self) -> Option<crate::history::RejectedFollowup> {
+        let (message, fusion) = self.escalation_receipt()?;
+        let review = self.resume.as_ref()?;
+        review.draft.as_ref()?;
+        Some(crate::history::RejectedFollowup::ManualReview {
+            message,
+            fusion,
+            prior: review.prior.last()?.clone(),
+            author: review.from_model.clone(),
+            target: review.upgrade.clone()?,
+        })
     }
 
     pub async fn escalate(&self, session: &Session) -> std::result::Result<(), copilot_sdk::Error> {

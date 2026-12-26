@@ -29,8 +29,11 @@ pub enum Answer {
     Commentary(&'static str),
     View(String),
     NarratedView(String),
+    Tasks(usize),
     Patch(String),
     SparsePatch(String),
+    Gated(Arc<Notify>, &'static str),
+    Frames(Vec<Value>),
     Slow,
     Error(&'static str),
     Broken,
@@ -64,6 +67,10 @@ impl Inference for Fake {
         let what = summary
             .or_else(|| self.queue.lock().pop_front())
             .unwrap_or(Answer::Text("OK"));
+        if let Answer::Gated(gate, _) = &what {
+            self.waiting.notify_one();
+            gate.notified().await;
+        }
         let call = format!("call_{id}");
         let mid = format!("msg_{id}");
         let rid = format!("resp_{id}");
@@ -78,8 +85,21 @@ impl Inference for Fake {
         let narrated = matches!(what, Answer::NarratedView(_));
         let summarized = narrated || matches!(what, Answer::Summarized(_) | Answer::SparsePatch(_));
         let commentary = matches!(what, Answer::Commentary(_));
+        let task = |n: usize| {
+            let mid = format!("{mid}_{n}");
+            let call = format!("{call}_{n}");
+            let args = json!({"agent_type":"explore","description":"Check fixture","prompt":"Return the word checked.","mode":"sync","name":format!("checker{n}")}).to_string();
+            (
+                json!({"type":"function_call","namespace":"functions","id":mid,"name":"task","arguments":"","call_id":call,"status":"in_progress"}),
+                json!({"type":"response.function_call_arguments.delta","item_id":mid,"output_index":n,"delta":args}),
+                json!({"type":"response.function_call_arguments.done","item_id":mid,"output_index":n,"arguments":args}),
+                json!({"type":"function_call","namespace":"functions","id":mid,"name":"task","arguments":args,"call_id":call,"status":"completed"}),
+            )
+        };
+        let mut outputs = 1;
         let (start, delta, end, item) = match what {
             Answer::Text(text)
+            | Answer::Gated(_, text)
             | Answer::SparseText(text)
             | Answer::Summarized(text)
             | Answer::Commentary(text) => (
@@ -97,12 +117,21 @@ impl Inference for Fake {
                     json!({"type":"function_call","namespace":"functions","id":mid,"name":"view","arguments":args,"call_id":call,"status":"completed"}),
                 )
             }
+            Answer::Tasks(count) => {
+                outputs = count;
+                task(0)
+            }
             Answer::Patch(input) | Answer::SparsePatch(input) => (
                 json!({"type":"custom_tool_call","namespace":"functions","id":mid,"name":"apply_patch","input":"","call_id":call,"status":"in_progress"}),
                 json!({"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":mid,"delta":input}),
                 json!({"type":"response.custom_tool_call_input.done","output_index":0,"item_id":mid,"input":input}),
                 json!({"type":"custom_tool_call","namespace":"functions","id":mid,"name":"apply_patch","input":input,"call_id":call,"status":"completed"}),
             ),
+            Answer::Frames(frames) => {
+                return Ok(Box::pin(stream::iter(
+                    frames.into_iter().map(|v| Ok(v.to_string())),
+                )));
+            }
             Answer::Slow => {
                 self.waiting.notify_one();
                 return Ok(Box::pin(stream::once(async {
@@ -117,12 +146,23 @@ impl Inference for Fake {
             }
             Answer::Error(message) => bail!("{message}"),
         };
-        events.extend([json!({"type":"response.output_item.added","output_index":0,"item":start}),
-               delta,end,json!({"type":"response.output_item.done","output_index":0,"item":item}),
-               json!({"type":"response.completed","response":{"id":rid,"object":"response","status":"completed","output":[item],
+        let mut output = vec![];
+        for (n, (start, delta, end, item)) in std::iter::once((start, delta, end, item))
+            .chain((1..outputs).map(task))
+            .enumerate()
+        {
+            events.extend([
+                json!({"type":"response.output_item.added","output_index":n,"item":start}),
+                delta,
+                end,
+                json!({"type":"response.output_item.done","output_index":n,"item":item}),
+            ]);
+            output.push(item);
+        }
+        events.push(json!({"type":"response.completed","response":{"id":rid,"object":"response","status":"completed","output":output,
                  "usage":{"input_tokens":2000,"output_tokens":40,"total_tokens":2040,
                  "input_tokens_details":{"cached_tokens":1280,"cache_write_tokens":512},
-                 "output_tokens_details":{"reasoning_tokens":7}}}})]);
+                 "output_tokens_details":{"reasoning_tokens":7}}}}));
         // Replay a large, token-sized stream without a paid request. The
         // final done event still carries the same complete patch as in SSE.
         if events[2]["type"] == "response.custom_tool_call_input.delta"

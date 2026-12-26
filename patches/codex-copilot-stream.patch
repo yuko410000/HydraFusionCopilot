@@ -40,10 +40,10 @@ index 17c968a90ea9ba2f258baee4a0cc9dde8801a725..c0d942603ccf05940725a2817a3e69e5
      }
  }
 diff --git a/codex-rs/codex-api/src/endpoint/responses_websocket.rs b/codex-rs/codex-api/src/endpoint/responses_websocket.rs
-index 51b981ae551a355b9a48ec3f98c2ffd584ec3ec6..595f7cd0b91877f76b7a156108827ddcdf85dfb0 100644
+index 51b981ae551a355b9a48ec3f98c2ffd584ec3ec6..e95d87e041af03fe8778b4986df4000f600f968f 100644
 --- a/codex-rs/codex-api/src/endpoint/responses_websocket.rs
 +++ b/codex-rs/codex-api/src/endpoint/responses_websocket.rs
-@@ -520,6 +520,54 @@ impl ResponsesWebsocketConnection {
+@@ -520,6 +520,80 @@ impl ResponsesWebsocketConnection {
              .is_none_or(|stream| stream.pump_task.is_finished())
      }
  
@@ -84,11 +84,37 @@ index 51b981ae551a355b9a48ec3f98c2ffd584ec3ec6..595f7cd0b91877f76b7a156108827ddc
 +                .await
 +                .map_err(|_| ApiError::Stream("idle timeout waiting for websocket".into()))?
 +                .ok_or_else(|| ApiError::Stream("stream closed before response.completed".into()))?
-+                .map_err(map_ws_stream_error)?;
++                .map_err(|error| {
++                    if let Some(denied) = codex_websocket_client::network_policy_denial(&error) {
++                        return ApiError::Transport(TransportError::Policy(denied));
++                    }
++                    let kind = match error {
++                        WsError::Io(e) => match e.kind() {
++                            std::io::ErrorKind::ConnectionReset => "connection reset",
++                            std::io::ErrorKind::ConnectionAborted => "connection aborted",
++                            std::io::ErrorKind::UnexpectedEof => "unexpected eof",
++                            std::io::ErrorKind::TimedOut => "io timeout",
++                            _ => "io error",
++                        },
++                        WsError::Protocol(
++                            tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
++                        ) => "missing close handshake",
++                        WsError::Protocol(_) => "protocol error",
++                        WsError::Capacity(_) => "capacity exceeded",
++                        WsError::Tls(_) => "tls error",
++                        WsError::ConnectionClosed | WsError::AlreadyClosed => "websocket closed",
++                        _ => "websocket read error",
++                    };
++                    ApiError::Stream(kind.into())
++                })?;
 +            match message {
 +                Message::Text(text) => return Ok(text.to_string()),
-+                Message::Close(_) | Message::Binary(_) => {
-+                    return Err(ApiError::Stream("expected Responses text frame".into()));
++                Message::Close(frame) => {
++                    let code = frame.map_or(1005, |f| u16::from(f.code));
++                    return Err(ApiError::Stream(format!("close frame {code}")));
++                }
++                Message::Binary(_) => {
++                    return Err(ApiError::Stream("unexpected binary frame".into()));
 +                }
 +                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
 +            }

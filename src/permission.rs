@@ -191,24 +191,64 @@ impl UserInputHandler for Terminal {
         for (i, option) in options.iter().enumerate() {
             prompt.push_str(&format!("\n  {}. {option}", i + 1));
         }
+        if !options.is_empty() {
+            prompt.push_str("\n可填写选项编号或原文，数字优先按编号选择。");
+        }
         let answer = self.ask(format!("{prompt}\n> ")).await?;
-        if let Some(choice) = answer
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|n| options.get(n))
-        {
-            return Some(UserInputResponse {
-                answer: choice.clone(),
-                was_freeform: false,
-            });
+        let result = user_answer(&answer, &options, allow_freeform != Some(false));
+        if result.is_none() && !answer.is_empty() {
+            eprintln!("选项无效，未提交回答。");
         }
-        if answer.is_empty() || allow_freeform == Some(false) {
-            return None;
-        }
-        Some(UserInputResponse {
-            answer,
-            was_freeform: true,
-        })
+        result
     }
+}
+
+pub(crate) fn user_answer(
+    answer: &str,
+    options: &[String],
+    freeform: bool,
+) -> Option<UserInputResponse> {
+    if answer.is_empty() {
+        return None;
+    }
+    if let Some(choice) = answer
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|n| options.get(n))
+        .or_else(|| options.iter().find(|option| *option == answer))
+    {
+        return Some(UserInputResponse {
+            answer: choice.clone(),
+            was_freeform: false,
+        });
+    }
+    if !freeform {
+        return None;
+    }
+    Some(UserInputResponse {
+        answer: answer.to_owned(),
+        was_freeform: true,
+    })
+}
+
+#[test]
+fn terminal_choice_text_and_number_are_not_freeform() {
+    let choices = ["approved".to_owned(), "declined".to_owned()];
+    for free in [false, true] {
+        for text in ["1", "approved"] {
+            let response = user_answer(text, &choices, free).expect("合法选项不应被静默丢弃");
+            assert_eq!(response.answer, "approved");
+            assert!(!response.was_freeform);
+        }
+    }
+    assert!(user_answer("other", &choices, false).is_none());
+    assert!(user_answer("other", &choices, true).unwrap().was_freeform);
+    assert_eq!(
+        user_answer("1", &["2".into(), "1".into()], false)
+            .unwrap()
+            .answer,
+        "2"
+    );
 }

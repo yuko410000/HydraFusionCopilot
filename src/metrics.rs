@@ -80,6 +80,8 @@ impl fmt::Display for Tokens {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     #[cfg(feature = "fusion-preview")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fusion_stage: Option<String>,
@@ -187,12 +189,14 @@ fn diagnostic(v: &Value) -> Option<String> {
         .filter(|s| !s.starts_with("sk-") && !s.starts_with("eyJ"))
         .map(String::from)
 }
+pub(crate) fn failure_code(body: &Value) -> Option<String> {
+    let e = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
+    diagnostic(&e["code"]).or_else(|| diagnostic(&e["type"]))
+}
 /// Do not reflect server-provided messages, prompts, headers or token content.
 pub fn failure(status: u16, body: &Value) -> String {
     let e = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
-    let code = diagnostic(&e["code"])
-        .or_else(|| diagnostic(&e["type"]))
-        .unwrap_or_else(|| "request_failed".to_owned());
+    let code = failure_code(body).unwrap_or_else(|| "request_failed".to_owned());
     let param = diagnostic(&e["param"])
         .map(|s| format!(" · 参数 {s}"))
         .unwrap_or_default();
@@ -208,12 +212,23 @@ pub fn failure(status: u16, body: &Value) -> String {
     format!("ChatGPT HTTP {status} · {code}{param}{hint}")
 }
 
+pub(crate) fn summary_parts(item: &Value) -> impl Iterator<Item = &str> {
+    item["summary"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "summary_text")
+        .filter_map(|part| part["text"].as_str().filter(|text| !text.is_empty()))
+}
+
 /// Metadata only. Codex decodes the event stream. Copilot assembles the
 /// messages, tool arguments and history. Keep no second transcript here.
 pub struct Monitor {
     start: Instant,
     stage: &'static str,
     has_text: bool,
+    nonfinal_ids: std::collections::HashSet<String>,
+    nonfinal_indices: std::collections::HashSet<u64>,
     terminal_message: Option<bool>,
     completed: bool,
     pub(crate) generated_bytes: u64,
@@ -221,11 +236,19 @@ pub struct Monitor {
     pub report: Report,
 }
 impl Monitor {
+    pub(crate) fn note_tool_input(&mut self) {
+        self.report
+            .first_tool_ms
+            .get_or_insert_with(|| self.start.elapsed().as_millis() as u64);
+    }
+
     pub fn new(start: Instant, prepare_ms: u64, prefix: String) -> Self {
         Self {
             start,
             stage: "等待模型输出",
             has_text: false,
+            nonfinal_ids: Default::default(),
+            nonfinal_indices: Default::default(),
             terminal_message: None,
             completed: false,
             generated_bytes: 0,
@@ -242,17 +265,19 @@ impl Monitor {
         match item["type"].as_str() {
             Some("message") => {
                 self.terminal_message = Some(
-                    item["phase"] != "commentary"
-                        && item["content"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .any(|part| {
-                                part["text"]
-                                    .as_str()
-                                    .or_else(|| part["refusal"].as_str())
-                                    .is_some_and(|s| !s.trim().is_empty())
-                            }),
+                    !matches!(
+                        item["phase"].as_str(),
+                        Some("commentary" | "partial_answer")
+                    ) && item["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|part| {
+                            part["text"]
+                                .as_str()
+                                .or_else(|| part["refusal"].as_str())
+                                .is_some_and(|s| !s.trim().is_empty())
+                        }),
                 );
                 if self.terminal_message == Some(true) {
                     self.report.first_text_ms.get_or_insert(time);
@@ -312,8 +337,36 @@ impl Monitor {
             }
             self.observe_item(&e["item"], time);
         }
+        if (kind == "response.reasoning_summary_text.done"
+            && e["text"].as_str().is_some_and(|text| !text.is_empty()))
+            || (kind == "response.output_item.done"
+                && e["item"]["type"] == "reasoning"
+                && summary_parts(&e["item"]).next().is_some())
+        {
+            self.report.first_summary_ms.get_or_insert(time);
+        }
+        if kind == "response.output_item.added"
+            && e["item"]["type"] == "message"
+            && matches!(
+                e["item"]["phase"].as_str(),
+                Some("commentary" | "partial_answer")
+            )
+        {
+            if let Some(id) = e["item"]["id"].as_str().filter(|id| !id.is_empty()) {
+                self.nonfinal_ids.insert(id.to_owned());
+            }
+            if let Some(index) = e["output_index"].as_u64() {
+                self.nonfinal_indices.insert(index);
+            }
+        }
         if kind == "response.output_text.delta"
             && let Some(chunk) = e["delta"].as_str()
+            && !e["item_id"]
+                .as_str()
+                .is_some_and(|id| self.nonfinal_ids.contains(id))
+            && !e["output_index"]
+                .as_u64()
+                .is_some_and(|i| self.nonfinal_indices.contains(&i))
         {
             self.has_text |= !chunk.trim().is_empty();
         }
@@ -338,13 +391,22 @@ impl Monitor {
                 }
             }
         }
+        if matches!(
+            kind,
+            "response.failed" | "response.incomplete" | "response.cancelled"
+        ) {
+            self.report.incomplete = true;
+            self.report.tokens = Tokens::from_usage(&e["response"]["usage"]);
+            self.report.total_ms = time;
+        }
         match kind {
             "response.completed" => {
                 ensure!(
                     !self.completed
-                        && e["response"]["status"]
-                            .as_str()
-                            .is_none_or(|s| s == "completed"),
+                        && e["response"].is_object()
+                        && e["response"].get("status").is_none_or(|s| s == "completed")
+                        && e["response"]["error"].is_null()
+                        && e["response"]["incomplete_details"].is_null(),
                     "响应终止状态异常"
                 );
                 self.completed = true;
@@ -356,11 +418,17 @@ impl Monitor {
                         self.observe_item(item, time);
                     }
                 }
+                if e["response"]["end_turn"] == false {
+                    self.terminal_message = Some(false);
+                }
                 self.report.tokens = Tokens::from_usage(&e["response"]["usage"]);
                 self.report.total_ms = time;
             }
-            "error" => bail!("{}", self.event_error(e)),
-            "response.failed" => bail!("{}", self.event_error(&e["response"])),
+            "error" | "response.failed" => {
+                let detail = if kind == "error" { e } else { &e["response"] };
+                return Err(crate::router::explicit_rejection(e)
+                    .unwrap_or_else(|| anyhow::anyhow!("{}", self.event_error(detail))));
+            }
             "response.incomplete" | "response.cancelled" => bail!("模型未完成回答 · {kind}"),
             _ => {}
         }

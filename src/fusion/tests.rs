@@ -43,6 +43,7 @@ fn route_for(tier: &str, h: &History, recovery: Option<Recovery>) -> SessionRout
         &profile,
         &models,
         &text,
+        false,
         h,
         crate::events::channel().0,
         recovery,
@@ -374,7 +375,7 @@ async fn successor_requires_new_plan_original_prompt_draft_and_notice() {
     next.observe("session.fusion_completed", &finished("new"));
     next.finish(1).unwrap();
     assert!(next.finish(2).is_err());
-    assert!(next.successor().unwrap().1.contains(FIRST));
+    assert!(next.successor().unwrap().contains(FIRST));
     assert!(next.recovery(&recovery.notice).is_none());
 }
 
@@ -631,7 +632,7 @@ async fn escalation_is_a_verified_native_dispatch_with_no_duplicate_send() {
     assert!(r.finish(1).is_err());
     r.observe("session.fusion_completed", &finished("new"));
     r.finish(1).unwrap();
-    assert!(r.successor().unwrap().1.contains("预设升级"));
+    assert!(r.successor().unwrap().contains("预设升级"));
     assert!(r.recovery(TASK).is_none());
 }
 
@@ -747,6 +748,7 @@ fn strict_route(resume: Option<Recovery>) -> SessionRoute {
         &profile,
         &models,
         TASK,
+        false,
         &History::default(),
         crate::events::channel().0,
         resume,
@@ -805,7 +807,8 @@ async fn strict_uses_the_native_other_tier_only_before_any_inference() {
         .unwrap();
     max.observe("session.fusion_completed", &finished("new"));
     max.finish(1).unwrap();
-    let (notice, caption) = max.successor().unwrap();
+    let notice = max.notice_digest();
+    let caption = max.successor().unwrap();
     assert!(notice.is_none() && caption.contains("仅 GPT") && caption.contains("Max"));
     assert!(max.recovery(TASK).is_none());
 }
@@ -905,6 +908,7 @@ async fn strict_high_only_policy_does_not_request_or_offer_max() {
         &p,
         &models,
         TASK,
+        false,
         &History::default(),
         crate::events::channel().0,
         None,

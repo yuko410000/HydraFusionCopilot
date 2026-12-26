@@ -4,6 +4,10 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[cfg(feature = "fusion-preview")]
 use crate::{
@@ -27,6 +31,8 @@ mod review;
 mod reviewed;
 #[cfg(feature = "fusion-preview")]
 mod strict;
+#[cfg(feature = "fusion-preview")]
+pub(crate) use strict::{ModelReadRejected, TierRejectedAfterRetraction};
 #[cfg(all(test, feature = "fusion-preview"))]
 mod tests;
 #[cfg(feature = "fusion-preview")]
@@ -161,6 +167,10 @@ struct RejectedPlan {
 }
 #[cfg(feature = "fusion-preview")]
 impl Recovery {
+    pub(crate) fn changes_tier(&self) -> bool {
+        self.alternate.is_some()
+    }
+
     fn has_handoff(&self, input: &Value) -> bool {
         includes(input, &self.original)
             && (self.upgrade.is_some() || includes(input, &self.notice))
@@ -214,6 +224,7 @@ struct Progress {
     roles: HashMap<String, HashSet<String>>,
     active: HashMap<String, (String, String)>,
     seen: HashSet<(String, [u8; 32])>,
+    completed_children: HashMap<String, Arc<AtomicUsize>>,
     admitted: HashMap<String, usize>,
     repair_handoff: Option<RepairHandoff>,
     completed: HashSet<(String, String)>,
@@ -233,7 +244,7 @@ struct Progress {
     other_denied: Option<String>,
     escalation: Option<Value>,
     #[cfg(feature = "fusion-preview")]
-    rpc_confirmed: bool,
+    dispatch_message: Option<String>,
     #[cfg(feature = "fusion-preview")]
     policy_denial: Option<String>,
     #[cfg(feature = "fusion-preview")]
@@ -297,6 +308,7 @@ impl SessionRoute {
         p: &Profile,
         models: &[Model],
         visible: &str,
+        manual_compaction: bool,
         history: &History,
         events: Events,
         resume: Option<Recovery>,
@@ -339,11 +351,11 @@ impl SessionRoute {
             strict: p.selected.model == GPT,
             require_review: p.selected.model == REVIEWED,
             inline: Default::default(),
-            manual_compaction: visible.trim() == "/compact",
+            manual_compaction,
             provisional: (p.selected.model == GPT
                 && has_max
                 && resume.is_none()
-                && visible.trim() != "/compact")
+                && !manual_compaction)
                 .then(|| uuid::Uuid::new_v4().to_string()),
             prompt: digest(visible),
             history: prior_prompts,
@@ -525,8 +537,20 @@ impl SessionRoute {
         );
         Ok(())
     }
+    pub fn notice_digest(&self) -> Option<String> {
+        self.resume
+            .as_ref()
+            .filter(|r| r.upgrade.is_none() && !self.strict && !self.state.borrow().seen.is_empty())
+            .map(|_| self.prompt.clone())
+    }
+
+    pub fn completed_single(&self) -> bool {
+        let s = self.state.borrow();
+        s.pattern == "single" && s.final_model.as_ref() == Some(&s.primary) && s.stopped.is_none()
+    }
+
     /// Provided only after a native completion event identified the author.
-    pub fn successor(&self) -> Option<(Option<String>, String)> {
+    pub fn successor(&self) -> Option<String> {
         if !self.strict && !self.require_review {
             self.resume.as_ref()?;
         }
@@ -552,12 +576,8 @@ impl SessionRoute {
         } else {
             "已重新编排并完成任务"
         };
-        Some((
-            self.resume
-                .as_ref()
-                .filter(|r| r.upgrade.is_none() && !self.strict)
-                .map(|_| self.prompt.clone()),
-            format!("*GitHub Fusion {action} · {pattern} · ChatGPT 订阅 `{model}`*\n\n"),
+        Some(format!(
+            "*GitHub Fusion {action} · {pattern} · ChatGPT 订阅 `{model}`*\n\n"
         ))
     }
     pub fn verify_result(&self) -> Result<()> {
@@ -761,7 +781,10 @@ impl SessionRoute {
                 self.state.send_if_modified(|s| {
                     if self.require_review && s.pattern == "single" {
                         result = Err(anyhow::anyhow!("多模型复核不允许执行 Single"));
-                    } else if !self.is_upgrade() || s.rpc_confirmed || s.stopped.is_some() {
+                    } else if !self.is_upgrade()
+                        || s.dispatch_message.is_some()
+                        || s.stopped.is_some()
+                    {
                         result = s.claim(model, invocation, input);
                     }
                     false
@@ -819,6 +842,15 @@ impl SessionRoute {
 }
 
 impl Progress {
+    fn request_count(&self) -> usize {
+        self.seen.len()
+            + self
+                .completed_children
+                .values()
+                .map(|n| n.load(Ordering::Relaxed))
+                .sum::<usize>()
+    }
+
     fn handoff(&mut self, v: &Value, target: &str) -> Result<()> {
         let phase = v["phaseId"].as_str().context("缺少失败阶段标识")?;
         let (role, model) = self.active.get(phase).context("未匹配到失败阶段")?;
@@ -840,7 +872,11 @@ impl Progress {
         let reported = v["usage"]["requestCount"]
             .as_u64()
             .context("缺少失败阶段用量")?;
-        let count = self.admitted.get(phase).context("失败阶段未提交推理")?;
+        let count = self.admitted.get(phase).context("失败阶段未提交推理")?
+            + self
+                .completed_children
+                .get(phase)
+                .map_or(0, |n| n.load(Ordering::Relaxed));
         let unreported = count
             .checked_sub(usize::try_from(reported)?)
             .filter(|n| *n <= 1)
@@ -1097,13 +1133,13 @@ impl Progress {
                             && v["finalSourcePhaseId"] == h.target,
                         "Fusion 最终结果与修复交接不符"
                     );
-                    self.seen.len() - h.unreported
+                    self.request_count() - h.unreported
                 } else {
                     ensure!(
                         v["outcome"] == "completed" && v["degradedReason"].is_null(),
                         "Fusion 未按原生方案完整完成，已拒绝降级结果"
                     );
-                    self.seen.len()
+                    self.request_count()
                 };
                 ensure!(
                     self.final_model.is_none()

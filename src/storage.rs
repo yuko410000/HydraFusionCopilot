@@ -220,8 +220,10 @@ impl Record {
                     .map(|s| s.merge(&report.tokens))
                     .unwrap_or_else(|| report.tokens.clone()),
             );
-            self.last = Some(report.clone());
-            self.responses += 1;
+            if !report.incomplete {
+                self.last = Some(report.clone());
+                self.responses += 1;
+            }
         }
         self.updated = now();
     }
@@ -275,12 +277,88 @@ fn path(root: &Path, id: &str) -> Result<PathBuf> {
     }
     Ok(root.join("sessions").join(format!("{id}.bin")))
 }
-pub fn list(root: &Path, account: &str) -> Result<Vec<Record>> {
+#[cfg(all(test, windows))]
+#[test]
+fn latest_session_uses_actual_write_order_for_equal_seconds() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let p = crate::support::models()?[0].profile("auto", "auto")?;
+    for _ in 0..2 {
+        Record::new("test".into(), root.into(), p.selected.clone()).save(root)?;
+    }
+    let files = fs::read_dir(root.join("sessions"))?.collect::<std::io::Result<Vec<_>>>()?;
+    let mut records = files
+        .iter()
+        .map(|entry| {
+            Record::load(
+                root,
+                entry.path().file_stem().unwrap().to_str().unwrap(),
+                "test",
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for _ in 0..3 {
+        records[0].record(1, &[]);
+        records[0].save(root)?;
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        records[1].record(2, &[]);
+        records[1].save(root)?;
+        if records[0].updated == records[1].updated {
+            break;
+        }
+    }
+    assert_eq!(records[0].updated, records[1].updated);
+    let first = files[0].path().metadata()?.modified()?;
+    let last = files[1].path().metadata()?.modified()?;
+    assert!(last > first);
+    let order = fs::read_dir(root.join("sessions"))?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(order, [files[0].path(), files[1].path()]);
+    let newest = list(root, "test")?.remove(0);
+    assert_eq!(newest.id, records[1].id, "first={first:?} last={last:?}");
+    assert_eq!(latest(root, "test")?.unwrap().id, newest.id);
+    assert_eq!(
+        list_map(root, "test", |r| r.id)?,
+        [records[1].id.clone(), records[0].id.clone()]
+    );
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn summary_and_latest_skip_foreign_and_unreadable_records_but_explicit_load_fails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    assert!(latest(root, "local")?.is_none());
+    assert!(list_map(root, "local", |r| r.id)?.is_empty());
+    let p = crate::support::models()?[0].profile("auto", "auto")?;
+    let mut other = Record::new("other".into(), root.into(), p.selected.clone());
+    other.updated += 100;
+    other.save(root)?;
+    let invalid = Uuid::new_v4().to_string();
+    fs::write(path(root, &invalid)?, b"corrupt")?;
+    assert!(latest(root, "local")?.is_none());
+    assert!(crate::chat::show_usage(root, "local", None).is_err());
+    let r = Record::new("local".into(), root.into(), p.selected);
+    r.save(root)?;
+    assert_eq!(latest(root, "local")?.unwrap().id, r.id);
+    assert_eq!(list_map(root, "local", |r| r.id)?, [r.id]);
+    for id in [&invalid, &other.id] {
+        assert!(crate::chat::show_usage(root, "local", Some(id)).is_err());
+    }
+    Ok(())
+}
+
+fn scan(
+    root: &Path,
+    account: &str,
+    mut visit: impl FnMut((u64, SystemTime), Record),
+) -> Result<()> {
     let dir = root.join("sessions");
     if !dir.is_dir() {
-        return Ok(vec![]);
+        return Ok(());
     }
-    let mut sessions = vec![];
     for file in fs::read_dir(dir)? {
         let file = file?;
         let p = file.path();
@@ -289,9 +367,33 @@ pub fn list(root: &Path, account: &str) -> Result<Vec<Record>> {
             && let Some(id) = p.file_stem().and_then(|s| s.to_str())
             && let Ok(r) = Record::load(root, id, account)
         {
-            sessions.push(r);
+            visit((r.updated, file.metadata()?.modified()?), r);
         }
     }
-    sessions.sort_unstable_by_key(|r| std::cmp::Reverse(r.updated));
-    Ok(sessions)
+    Ok(())
+}
+
+pub(crate) fn list_map<T>(
+    root: &Path,
+    account: &str,
+    project: impl Fn(Record) -> T,
+) -> Result<Vec<T>> {
+    let mut sessions = Vec::new();
+    scan(root, account, |key, r| sessions.push((key, project(r))))?;
+    sessions.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
+    Ok(sessions.into_iter().map(|(_, row)| row).collect())
+}
+
+pub fn list(root: &Path, account: &str) -> Result<Vec<Record>> {
+    list_map(root, account, std::convert::identity)
+}
+
+pub(crate) fn latest(root: &Path, account: &str) -> Result<Option<Record>> {
+    let mut latest = None;
+    scan(root, account, |key, r| {
+        if latest.as_ref().is_none_or(|(old, _)| key > *old) {
+            latest = Some((key, r));
+        }
+    })?;
+    Ok(latest.map(|(_, record)| record))
 }

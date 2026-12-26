@@ -1,7 +1,7 @@
 use super::{connect, show_models, usage};
 use crate::{
     catalog::{Profile, find},
-    engine::{Conversation, Source},
+    engine::{Conversation, Source, TurnInput},
     events::{self, Event},
     permission::{Terminal, display},
 };
@@ -13,7 +13,8 @@ use std::{fs, path::Path};
 use std::{io::Write, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-const HELP: &str = "  /provider [订阅]     选择 chatgpt、copilot，切换时带上当前可见问答
+const HELP: &str =
+    "  /provider [订阅] [模型 ID]  切换 chatgpt、copilot，可同时重选模型，保留可见问答
   /login [chatgpt|copilot]  登录当前或指定订阅
   /model [模型 ID]     列出候选模型或切换
   /context [长度]      查询预算或切换窗口，例 128k、272k、max、auto
@@ -60,6 +61,110 @@ pub(super) struct Chat {
     pub(super) terminal: Arc<Terminal>,
     pub(super) attachments: Vec<Attachment>,
 }
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn startup_image_filter_expires_after_clearing_images_but_pool_remains() -> Result<()> {
+    use crate::{
+        engine::Services,
+        support::{Fake, models},
+    };
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("image.png");
+    fs::write(&image, b"\x89PNG\r\n\x1a\n")?;
+    for restricted in [false, true] {
+        let mut options = super::Options {
+            images: vec![image.clone()],
+            ..Default::default()
+        };
+        if restricted {
+            options.pool = vec!["gpt-6.3-astra".into()];
+        }
+        let mut settings = Services::new(dir.path(), dir.path(), None, None);
+        options.configure_catalog(&mut settings);
+        let mut plan = models()?;
+        plan.reverse();
+        settings.filter_plan_models(&mut plan, &models()?)?;
+        let services = Arc::new(Services::offline(
+            dir.path(),
+            dir.path(),
+            plan,
+            Arc::new(Fake::default()),
+            1,
+        ));
+        let mut chat = options.open_chat(
+            &services,
+            Source::ChatGpt,
+            None,
+            Arc::new(Terminal::default()),
+        )?;
+        assert!(chat.conversation.selected()?.1.vision);
+        assert!(chat.input("/model gpt-test").await.is_err());
+        chat.input("/clear-images").await?;
+        assert_eq!(chat.input("/model gpt-test").await.is_ok(), !restricted);
+        assert_eq!(chat.conversation.selected()?.1.vision, restricted);
+        if !restricted {
+            assert!(
+                chat.input(&format!("/image {}", image.display()))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn provider_can_explicitly_replace_a_retired_inactive_model() -> Result<()> {
+    use crate::{
+        engine::Services,
+        support::{Fake, models},
+    };
+    let dir = tempfile::tempdir()?;
+    let fake = Arc::new(Fake::default());
+    let services = Arc::new(Services::offline(
+        dir.path(),
+        dir.path(),
+        models()?,
+        fake.clone(),
+        1,
+    ));
+    let peer = services.add_github_fixture().await?;
+    let profile = services
+        .ready(Source::ChatGpt)
+        .unwrap()
+        .choose(None, None, None)?;
+    let mut record = services.new_record(Source::ChatGpt, &profile)?;
+    record.github_account = Some(services.ready(Source::Copilot).unwrap().account.clone());
+    record.github_model = Some("retired".into());
+    let terminal = Arc::new(Terminal::default());
+    let mut chat = Chat {
+        conversation: Conversation::open(
+            services.clone(),
+            record,
+            super::controls(&terminal, Default::default()),
+        )?,
+        terminal,
+        attachments: vec![],
+    };
+    assert!(chat.input("/provider copilot").await.is_err());
+    assert_eq!(chat.conversation.selected()?.0, Source::ChatGpt);
+    chat.input("/provider copilot demo-1").await?;
+    assert_eq!(chat.conversation.selected()?.0, Source::Copilot);
+    chat.conversation.record.selection.model = "retired".into();
+    assert!(chat.input("/provider chatgpt").await.is_err());
+    assert_eq!(chat.conversation.selected()?.0, Source::Copilot);
+    chat.input("/provider chatgpt gpt-test").await?;
+    let saved = &chat.conversation.record;
+    let reloaded = crate::storage::Record::load(dir.path(), &saved.id, &saved.account)?;
+    assert_eq!(reloaded.selection.model, "gpt-test");
+    assert_eq!(reloaded.github_model.as_deref(), Some("demo-1"));
+    assert!(reloaded.history.visible.is_empty() && fake.log.lock().is_empty());
+    services.shutdown().await;
+    peer.abort();
+    Ok(())
+}
+
 impl Chat {
     pub(super) fn banner(&self) -> Result<()> {
         let (source, p) = self.conversation.selected()?;
@@ -75,29 +180,43 @@ impl Chat {
         let choice = if arg.is_empty() {
             self.terminal.ask("切换订阅并保留可见问答\n  1  ChatGPT 套餐或积分\n  2  GitHub Copilot\n请选择 [回车取消] ".into()).await.unwrap_or_default()
         } else {
-            arg.to_ascii_lowercase()
+            arg.to_owned()
         };
-        let source = match choice.as_str() {
+        let mut fields = choice.split_whitespace();
+        let source = match fields
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "1" => Source::ChatGpt,
             "2" => Source::Copilot,
             "" => return Ok(()),
             s => Source::parse(s)?,
         };
+        let model = fields.next();
+        ensure!(fields.next().is_none(), "用法：/provider <订阅> [模型 ID]");
         let services = self.conversation.services.clone();
         connect(&services, &self.terminal, source).await?;
         let c = services.catalog(source).await?;
         let r = &self.conversation.record;
-        let p = if source == Source::ChatGpt && r.plan_account.is_some() {
+        let selected = if model.is_some() {
+            c.choose(model, None, None)
+        } else if source == Source::ChatGpt && r.plan_account.is_some() {
             c.choose(
                 Some(&r.selection.model),
                 Some(&r.selection.context.to_string()),
                 Some(&r.selection.effort),
-            )?
+            )
         } else if source == Source::Copilot {
-            c.choose(r.github_model.as_deref(), None, r.github_effort.as_deref())?
+            c.choose(r.github_model.as_deref(), None, r.github_effort.as_deref())
         } else {
-            c.choose(None, None, None)?
+            c.choose(None, None, None)
         };
+        let p = selected.with_context(|| {
+            show_models(&c.models);
+            format!("请用 /provider {} <模型 ID> 重选模型", source.id())
+        })?;
         self.change(source, p)
     }
     fn change(&mut self, source: Source, p: Profile) -> Result<()> {
@@ -129,14 +248,8 @@ impl Chat {
         if line.is_empty() {
             return Ok(());
         }
-        if !line.starts_with('/') || line.starts_with("//") {
-            return self
-                .send(if line.starts_with("//") {
-                    &line[1..]
-                } else {
-                    line
-                })
-                .await;
+        if let Some(input) = TurnInput::terminal_text(line) {
+            return self.send(input).await;
         }
         let (command, arg) = line
             .split_once(char::is_whitespace)
@@ -163,7 +276,7 @@ impl Chat {
                     arg.is_empty() && self.attachments.is_empty(),
                     "/escalate 不接受参数或附件"
                 );
-                self.send("/escalate").await?;
+                self.send(TurnInput::parse(line, line)?).await?;
             }
             "/provider" => self.provider(arg).await?,
             "/login" => {
@@ -216,7 +329,7 @@ impl Chat {
                     .confirm("使用 Copilot 压缩当前会话？生成摘要可能消耗当前订阅额度。")
                     .await
                 {
-                    self.send("/compact").await?;
+                    self.send(TurnInput::parse(line, line)?).await?;
                 }
             }
             "/model" if arg.is_empty() => {
@@ -301,7 +414,7 @@ impl Chat {
         );
         Ok(())
     }
-    pub(super) async fn send(&mut self, prompt: &str) -> Result<()> {
+    pub(super) async fn send(&mut self, input: TurnInput<'_>) -> Result<()> {
         self.terminal.take_denied();
         let (tx, mut rx) = events::channel();
         let cancel = CancellationToken::new();
@@ -311,9 +424,13 @@ impl Chat {
         let mut lost = false;
         let tty = self.terminal.interactive;
         let result = {
-            let task = self
-                .conversation
-                .send(prompt, attachments, tx, cancel.clone());
+            let task = self.conversation.send_visible(
+                uuid::Uuid::new_v4().to_string(),
+                input,
+                attachments,
+                tx,
+                cancel.clone(),
+            );
             tokio::pin!(task);
             let mut finished = None;
             let mut listening = true;

@@ -19,58 +19,90 @@ pub(super) struct Job {
 }
 impl Job {
     fn text(&self, content: &str) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "本轮已取消");
         self.host.action(
             &self.id,
             json!({"type":"chat/responsePart","turnId":self.turn,
             "part":{"kind":"markdown","id":Uuid::new_v4().to_string(),"content":content}}),
         )
     }
+    async fn login_catalog(&self, source: Source) -> Result<()> {
+        #[cfg(all(test, windows))]
+        if source == Source::Copilot && self.host.login_fixture.get().is_some() {
+            return Err(crate::engine::NoGitHubLogin.into());
+        }
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => bail!("本轮已取消"),
+            result = self.host.services.catalog(source) => result.map(|_| ()),
+        }
+    }
+    fn login_command(&self) -> Result<std::process::Command> {
+        #[cfg(all(test, windows))]
+        if let Some(dir) = self.host.login_fixture.get() {
+            return super::state::fake_login_command(dir);
+        }
+        crate::native::command(&crate::native::resolve()?, &["login".into()])
+    }
     async fn login(&self, source: Source) -> Result<()> {
         let service = &self.host.services;
-        if service.ready(source).is_some()
+        let connected = service.ready(source).is_some()
             && (source != Source::ChatGpt
                 || service
                     .auth
                     .as_ref()
-                    .is_none_or(|auth| auth.signed_in().unwrap_or(false)))
-        {
-            return self.text("此订阅已经连接。请在模型列表中选择要使用的模型。");
-        }
+                    .is_none_or(|auth| auth.signed_in().unwrap_or(false)));
         match source {
+            _ if connected => (),
             Source::ChatGpt => {
                 let auth = service.auth.as_ref().context("当前模式不允许登录")?;
                 if !auth.signed_in()? {
                     self.text("请在系统浏览器里使用 ChatGPT 登录。登录不消耗推理额度。")?;
-                    auth.login(auth.has_legacy()?).await?;
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => bail!("本轮已取消"),
+                        result = auth.login(auth.has_legacy()?) => result?,
+                    }
                 }
             }
             Source::Copilot => {
-                if let Err(e) = service.catalog(source).await {
+                if let Err(e) = self.login_catalog(source).await {
                     if !e.is::<crate::engine::NoGitHubLogin>() {
                         return Err(e);
                     }
                     self.text("请在本机 Agent Host 窗口中完成 GitHub Copilot 登录。")?;
-                    let path = crate::native::resolve()?;
-                    let code = tokio::task::spawn_blocking(move || {
-                        crate::native::run(&path, &["login".into()])
-                    })
-                    .await??;
-                    ensure!(code == 0, "GitHub 登录没有完成");
+                    let mut child = tokio::process::Command::from(self.login_command()?)
+                        .kill_on_drop(true)
+                        .spawn()
+                        .context("启动原版 Copilot 失败")?;
+                    let status = tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => {
+                            child.kill().await.context("未能回收本次 Copilot 登录进程")?;
+                            bail!("本轮已取消");
+                        }
+                        result = child.wait() => result.context("等待 Copilot 登录失败")?,
+                    };
+                    ensure!(status.success(), "GitHub 登录没有完成");
                 }
             }
         }
-        service.catalog(source).await?;
+        self.login_catalog(source).await?;
         if source == Source::Copilot
             && service
                 .auth
                 .as_ref()
                 .is_some_and(|a| a.signed_in().unwrap_or(false))
-            && let Err(e) = service.catalog(Source::ChatGpt).await
+            && let Err(e) = self.login_catalog(Source::ChatGpt).await
         {
             self.text(&format!("Copilot 已连接。ChatGPT 模型目录暂不可用，{e}"))?;
         }
+        ensure!(!self.cancel.is_cancelled(), "本轮已取消");
         self.host.publish_agents();
         self.host.restore()?;
+        if connected {
+            return self.text("此订阅已经连接。请在模型列表中选择要使用的模型。");
+        }
         self.text("连接成功。请从上方选择模型并发送任务，刚才的消息没有发给任何模型。")
     }
     async fn execute(&mut self) -> Result<()> {
@@ -166,19 +198,31 @@ impl Job {
             self.record = None;
         }
         let conversation = self.previous.as_mut().context("无法创建会话")?;
-        let changed = conversation.selected()? != (source, profile.clone());
-        conversation.select(source, &profile)?;
-        if changed || prompt.trim() == "/compact" {
+        let changed = conversation.select_if_changed(source, &profile)?;
+        if changed {
             self.host.context(&self.id, &self.turn, None)?;
         }
-        if let Some(room) = self.host.store.lock().rooms.get_mut(&self.id) {
+        {
+            let mut store = self.host.store.lock();
+            let room = store.rooms.get_mut(&self.id).context("会话不存在")?;
+            let sync_draft = room.seeded_draft && room.model != self.model;
             room.model = self.model.clone();
+            if sync_draft {
+                self.host.chat_locked(
+                    &mut store,
+                    &self.id,
+                    json!({
+                        "type":"chat/draftChanged",
+                        "draft":{"text":"","origin":{"kind":"user"},"model":sel}
+                    }),
+                    None,
+                )?;
+            }
         }
         let (tx, mut rx) = events::channel();
         let task = conversation.send_visible(
             self.turn.clone(),
-            prompt,
-            &text,
+            crate::engine::TurnInput::parse(prompt, &text)?,
             attachments,
             tx,
             self.cancel.clone(),
@@ -214,8 +258,30 @@ impl Job {
         let result = self.execute().await;
         let _ = self.host.activity(&self.id, &self.turn, None);
         let duration = self.started.elapsed().as_millis() as u64;
-        let interrupted = self.cancel.is_cancelled();
-        if !interrupted {
+        let mut store = self.host.store.lock();
+        let Some(room) = store.rooms.get_mut(&self.id) else {
+            return;
+        };
+        let Some(active) = room.active.take_if(|a| a.id == self.turn) else {
+            eprintln!("Agent Host 无法归还已失效的轮次");
+            return;
+        };
+        room.conversation = self.previous;
+        room.record = self.record;
+        let usage = room
+            .conversation
+            .as_ref()
+            .map(|c| &c.record)
+            .or(room.record.as_ref())
+            .filter(|r| r.history.native_session.is_some())
+            .and_then(|r| r.native_usage.clone());
+        if let Err(e) = self.host.context_locked(&mut store, &self.id, usage) {
+            eprintln!("Agent Host 无法同步最终上下文用量 · {e}");
+        }
+        let interrupted = active.cancel.is_cancelled();
+        let terminal = if let Some((action, origin)) = active.cancellation {
+            Some((action, Some(origin)))
+        } else if !interrupted {
             let action = match &result {
                 Ok(()) => {
                     json!({"type":"chat/turnComplete","turnId":self.turn,"duration":duration})
@@ -223,20 +289,21 @@ impl Job {
                 Err(e) => json!({"type":"chat/error","turnId":self.turn,"duration":duration,
                     "part":{"kind":"error","error":{"errorType":"provider","message":display(&e.to_string())}}}),
             };
-            if let Err(e) = self.host.action(&self.id, action) {
-                eprintln!("Agent Host 无法完成当前轮次 · {e}");
-            }
-        }
+            Some((action, None))
+        } else {
+            None
+        };
+        if let Some((action, origin)) = terminal
+            && let Err(e) = self.host.chat_locked(&mut store, &self.id, action, origin)
         {
-            let mut store = self.host.store.lock();
-            if let Some(room) = store.rooms.get_mut(&self.id) {
-                room.active = None;
-                room.conversation = self.previous;
-                room.record = self.record;
-            }
+            eprintln!("Agent Host 无法完成当前轮次 · {e}");
         }
-        self.host
-            .status(&self.id, if result.is_ok() || interrupted { 1 } else { 2 });
+        self.host.status_locked(
+            &mut store,
+            &self.id,
+            if result.is_ok() || interrupted { 1 } else { 2 },
+            false,
+        );
     }
 }
 
@@ -386,11 +453,11 @@ fn attachments(message: &Value, cwd: &std::path::Path) -> Result<(String, Vec<At
                     matches!(
                         mime,
                         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                    ) && images.len() < 4
-                        && data.len() < 14 * 1024 * 1024,
-                    "每轮只接受最多 4 张本地图片，每张不超过 10 MB"
+                    ) && images.len() < MAX_IMAGES
+                        && data.len() <= MAX_ENCODED_IMAGE,
+                    "每轮只接受最多 4 张本地图片，每张不超过 10 MiB"
                 );
-                ensure!(STANDARD.decode(data)?.len() <= 10 * 1024 * 1024, "图片过大");
+                ensure!(STANDARD.decode(data)?.len() <= MAX_IMAGE_BYTES, "图片过大");
                 images.push(Attachment::Blob {
                     data: data.to_string(),
                     mime_type: mime.to_string(),

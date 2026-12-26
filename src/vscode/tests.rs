@@ -16,19 +16,29 @@ mod fusion;
 fn fusion_vision_requires_shared_support_in_both_catalogs() -> Result<()> {
     for session in [false, true] {
         let key = if session { "list" } else { "models" };
-        for (subscription, native) in [(true, true), (true, false), (false, true)] {
+        for (subscription, native) in [(true, true), (true, false), (false, true), (false, false)] {
             let mut models = models()?;
             models[0].supports_fast = true;
             models[1].vision = subscription;
+            models[1].supports_fast = true;
             let mut list = json!({
                 "auto":{"tiers":[{"fusionTier":"high","status":{"enabled":true}}]},
                 key:[
                     {"id":"gpt-6.3-astra","capabilities":{"supports":{"vision":true}}},
-                    {"id":"gpt-test","capabilities":{"supports":{"vision":native}}}
+                    {"id":"gpt-test","capabilities":{"supports":{"vision":native}}},
+                    {"id":"other","capabilities":{"supports":{"vision":true}}},
+                    {"id":"gpt-custom","customModel":{},"capabilities":{"supports":{"vision":true}}}
                 ]
             });
+            let other = [list[key][2].clone(), list[key][3].clone()];
             Catalog(models.into()).list(session, &mut list)?;
-            for id in [models::FUSION, "hydra-gpt-fusion-fast"] {
+            assert_eq!(&list[key].as_array().unwrap()[2..4], &other);
+            for id in [
+                models::FUSION,
+                "hydra-gpt-fusion-fast",
+                "gpt-test",
+                "gpt-test-fast",
+            ] {
                 let row = list[key]
                     .as_array()
                     .unwrap()
@@ -42,6 +52,94 @@ fn fusion_vision_requires_shared_support_in_both_catalogs() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn intersected_efforts_do_not_advertise_a_removed_default() -> Result<()> {
+    for session in [false, true] {
+        let key = if session { "list" } else { "models" };
+        for (default, levels, expected) in [
+            (
+                "none",
+                json!(["none", "low", "high"]),
+                json!(["low", "high"]),
+            ),
+            (
+                "high",
+                json!(["none", "low", "high"]),
+                json!(["low", "high"]),
+            ),
+            ("none", json!(["none"]), json!([])),
+        ] {
+            let mut models = models()?;
+            models[1].supports_fast = true;
+            models[1].efforts = vec!["low".into(), "high".into()];
+            let mut row = json!({"id":"gpt-test","defaultReasoningEffort":default});
+            if session {
+                row["capabilities"]["supports"]["reasoning_effort"] = levels;
+            } else {
+                row["supportedReasoningEfforts"] = levels;
+            }
+            let mut list = json!({key:[row]});
+            let catalog = Catalog(models.into());
+            catalog.list(session, &mut list)?;
+            for row in list[key].as_array().unwrap() {
+                let efforts = if session {
+                    &row["capabilities"]["supports"]["reasoning_effort"]
+                } else {
+                    &row["supportedReasoningEfforts"]
+                };
+                assert_eq!(efforts, &expected);
+                if default == "high" {
+                    assert_eq!(row["defaultReasoningEffort"], default);
+                } else {
+                    assert!(row.get("defaultReasoningEffort").is_none(), "{row}");
+                }
+            }
+            let fake = Arc::new(Fake::default());
+            let handler = Handler::new(
+                catalog,
+                Arc::new(Router::new("test", Some(fake.clone()), 2)),
+            );
+            let mut raw = json!({"model":"gpt-test","input":"test"});
+            if let Some(value) = list[key][0].get("defaultReasoningEffort") {
+                raw["reasoning"]["effort"] = value.clone();
+            }
+            assert_eq!(request(&handler, &raw).await?.status, 200);
+            assert_eq!(
+                fake.log.lock()[0]["reasoning"]["effort"],
+                list[key][0]["defaultReasoningEffort"]
+            );
+            if !expected.as_array().unwrap().is_empty() {
+                raw["reasoning"]["effort"] = "low".into();
+                assert_eq!(request(&handler, &raw).await?.status, 200);
+                assert_eq!(fake.log.lock()[1]["reasoning"]["effort"], "low");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn policy_only_narrows_confirmed_native_reasoning_controls() -> Result<()> {
+    let catalog = Catalog(models()?.into());
+    let ids = catalog
+        .native_ids(&json!({"list":[{"id":"gpt-6.3-astra"},{"id":"gpt-test","customModel":{}}]}));
+    let mut policy = json!({"ready":true,"models":[
+        {"modelId":"gpt-6.3-astra","reasoningEfforts":["none","high"],"defaultReasoningEffort":"none","needsEnablement":true,"contextTiers":[{"value":"default","name":"272K"}]},
+        {"modelId":"gpt-test","reasoningEfforts":["custom"]},
+        {"modelId":"gpt-6.3-astra","providerId":"other","reasoningEfforts":["other"]},
+        {"modelId":"non-gpt","reasoningEfforts":["none"]}
+    ]});
+    let mut expected = policy.clone();
+    expected["models"][0]["reasoningEfforts"] = json!(["high"]);
+    expected["models"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("defaultReasoningEffort");
+    catalog.selection_policy(&mut policy, &ids);
+    assert_eq!(policy, expected);
     Ok(())
 }
 
@@ -318,6 +416,26 @@ fn non_gpt_and_catalog_requests_stay_native_and_unsupported_gpt_does_not_fall_th
 }
 
 #[tokio::test]
+async fn native_quota_pause_does_not_offer_a_terminal_command() -> Result<()> {
+    let (handler, fake) = fixture(1)?;
+    handler.router.note_failure(crate::metrics::LIMIT);
+    assert!(
+        handler
+            .router
+            .available()
+            .unwrap_err()
+            .to_string()
+            .contains("/reconnect")
+    );
+    let response = request(&handler, &json!({"model":"gpt-test","input":"test"})).await?;
+    assert_eq!(response.status, 400);
+    let text = body(response).await?;
+    assert!(text.contains("重新启动 VS Code") && !text.contains("/reconnect"));
+    assert!(fake.log.lock().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_gpt_only_uses_the_plan_and_never_retries_on_github() -> Result<()> {
     let (handler, fake) = fixture(1)?;
     let raw = json!({
@@ -444,32 +562,178 @@ async fn disabled_search_does_not_hide_incompatible_history() -> Result<()> {
 }
 
 #[tokio::test]
+async fn ordinary_rate_limit_after_upload_is_not_a_transport_break_or_quota_pause() -> Result<()> {
+    let (handler, fake) = fixture(3)?;
+    for stream in [true, false] {
+        fake.next([Answer::Frames(vec![json!({"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"private message","param":"private"}})])]);
+        let reply = request(
+            &handler,
+            &json!({"model":"gpt-test","input":"fixture","stream":stream}),
+        )
+        .await?;
+        let status = reply.status;
+        assert_eq!(reply.headers["x-should-retry"], "false");
+        let text = body(reply).await?;
+        assert_eq!(status, if stream { 200 } else { 429 }, "{text}");
+        assert!(
+            text.contains("rate_limit_exceeded") && !text.contains("private"),
+            "{text}"
+        );
+        if stream {
+            let event: Value = serde_json::from_str(
+                text.strip_prefix("event: error\ndata: ")
+                    .context("missing event")?,
+            )?;
+            assert_eq!(event["code"], "rate_limit_exceeded");
+            assert_eq!(event["status"], 429);
+        }
+    }
+    assert_eq!(fake.log.lock().len(), 2);
+    handler.router.available()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_failures_use_explicit_codes_in_both_response_modes() -> Result<()> {
+    for (code, status, kind) in [
+        ("rate_limit_exceeded", 429, "rate_limit_exceeded"),
+        ("slow_down", 429, "rate_limit_exceeded"),
+        ("unknown_error", 502, "upstream_error"),
+        (crate::metrics::LIMIT, 429, "upstream_error"),
+    ] {
+        for stream in [false, true] {
+            let (handler, fake) = fixture(2)?;
+            let mut response = json!({"id":"r","status":"failed","error":{
+                "code":code,"message":"private: rate limit reached","param":"private"}});
+            if code == "slow_down" && stream {
+                response.as_object_mut().unwrap().remove("status");
+            }
+            fake.next([Answer::Frames(vec![
+                json!({"type":"response.failed","response":response}),
+            ])]);
+            let reply = request(
+                &handler,
+                &json!({"model":"gpt-test","input":"fixture","stream":stream}),
+            )
+            .await?;
+            let http = reply.status;
+            assert_eq!(reply.headers["x-should-retry"], "false");
+            let text = body(reply).await?;
+            assert_eq!(http, if stream { 200 } else { status }, "{code}: {text}");
+            assert!(!text.contains("private"), "{text}");
+            if stream {
+                let event: Value = serde_json::from_str(
+                    text.strip_prefix("event: error\ndata: ")
+                        .context("缺少失败事件")?,
+                )?;
+                assert_eq!(event["code"], kind, "{text}");
+                if status == 429 {
+                    assert_eq!(event["status"], 429);
+                }
+            }
+            assert_eq!(fake.log.lock().len(), 1);
+            assert_eq!(
+                handler.router.available().is_err(),
+                code == crate::metrics::LIMIT
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upstream_limits_have_distinct_safe_messages() -> Result<()> {
+    for (code, hint, status) in [
+        ("context_length_exceeded", "上下文", 502),
+        ("insufficient_quota", "额度", 502),
+        ("usage_limit_reached", "usage_limit_reached", 429),
+    ] {
+        for stream in [false, true] {
+            let (handler, fake) = fixture(2)?;
+            let frame = if status == 429 {
+                json!({"type":"error","status":429,"error":{"type":code,"message":"private","plan_type":"private"}})
+            } else {
+                json!({"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":code,"message":"private","param":"private"}}})
+            };
+            fake.next([Answer::Frames(vec![frame])]);
+            let reply = request(
+                &handler,
+                &json!({"model":"gpt-test","input":"fixture","stream":stream}),
+            )
+            .await?;
+            let http = reply.status;
+            assert_eq!(reply.headers["x-should-retry"], "false");
+            let text = body(reply).await?;
+            assert_eq!(http, if stream { 200 } else { status }, "{text}");
+            assert!(
+                text.contains(hint)
+                    && !text.contains("private")
+                    && !text.contains("inference_interrupted"),
+                "{text}"
+            );
+            if stream && status == 429 {
+                let data: Value = serde_json::from_str(
+                    text.strip_prefix("event: error\ndata: ")
+                        .context("缺少失败帧")?,
+                )?;
+                assert_eq!(data["status"], 429);
+            }
+            handler.router.available()?;
+            assert_eq!(fake.log.lock().len(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn timeout_is_not_a_protocol_error_even_after_streaming_starts() -> Result<()> {
-    struct Timeout;
+    struct ReadFailure(&'static str);
     #[async_trait::async_trait]
-    impl crate::router::Inference for Timeout {
+    impl crate::router::Inference for ReadFailure {
         async fn open(&self, _: Value) -> Result<crate::router::StreamBody> {
-            Ok(Box::pin(futures::stream::once(async {
-                Err(crate::router::upstream_error(
-                    504,
-                    "ChatGPT WebSocket 长时间无响应",
-                ))
+            let error = codex_api::ApiError::Stream(self.0.into());
+            Ok(Box::pin(futures::stream::once(async move {
+                Err(crate::plan::translate(error))
             })))
         }
     }
-    let router = Arc::new(Router::new("isolated", Some(Arc::new(Timeout)), 2));
-    let handler = Handler::new(Catalog(models()?.into()), router);
-    for streaming in [false, true] {
-        let raw = json!({"model":"gpt-test","input":"test","stream":streaming});
-        let response = request(&handler, &raw).await?;
-        assert_eq!(response.status, if streaming { 200 } else { 504 });
-        assert_eq!(response.headers["x-should-retry"], "false");
-        let data = body(response).await?;
-        assert!(data.contains("upstream_timeout") && data.contains("长时间无响应"));
-        assert_eq!(data.contains("event: error\n"), streaming);
-        assert!(!data.contains("response.completed"));
+    for (error, status, kind, detail) in [
+        (
+            "idle timeout waiting for websocket",
+            504,
+            "upstream_timeout",
+            "长时间无响应",
+        ),
+        ("io timeout", 504, "upstream_timeout", "网络读写超时"),
+        ("connection reset", 502, "upstream_error", "连接被重置"),
+    ] {
+        let router = Arc::new(Router::new(
+            "isolated",
+            Some(Arc::new(ReadFailure(error))),
+            2,
+        ));
+        let handler = Handler::new(Catalog(models()?.into()), router);
+        for streaming in [false, true] {
+            let raw = json!({"model":"gpt-test","input":"test","stream":streaming});
+            let response = request(&handler, &raw).await?;
+            assert_eq!(response.status, if streaming { 200 } else { status });
+            assert_eq!(response.headers["x-should-retry"], "false");
+            let data = body(response).await?;
+            if streaming {
+                let event: Value = serde_json::from_str(
+                    data.strip_prefix("event: error\ndata: ")
+                        .context("缺少错误事件")?,
+                )?;
+                assert_eq!(event["type"], "error");
+                assert_eq!(event["code"], kind);
+            } else {
+                let body: Value = serde_json::from_str(&data)?;
+                assert_eq!(body["error"]["type"], kind);
+            }
+            assert!(data.contains(detail));
+        }
+        assert_eq!(handler.router.counts().0, 2);
     }
-    assert_eq!(handler.router.counts().0, 2);
     Ok(())
 }
 
@@ -499,6 +763,320 @@ async fn buffered_replies_recover_tools_but_never_commit_partial_output() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn mismatched_response_ids_cannot_complete_either_response_mode() -> Result<()> {
+    let (handler, fake) = fixture(6)?;
+    let tool = json!({"id":"item","type":"function_call","name":"view","call_id":"call","status":"completed","arguments":"{}"});
+    for created in [None, Some("B"), Some("A")] {
+        let conflict = created == Some("A");
+        for stream in [false, true] {
+            let mut frames = vec![];
+            if let Some(id) = created {
+                frames.push(json!({"type":"response.created","response":{"id":id}}));
+            }
+            frames.push(json!({"type":"response.completed","response":{"id":"B","status":"completed","output":[tool]}}));
+            fake.next([Answer::Frames(frames)]);
+            let response = request(
+                &handler,
+                &json!({"model":"gpt-test","input":"test","stream":stream}),
+            )
+            .await?;
+            assert_eq!(response.status, if conflict && !stream { 502 } else { 200 });
+            let data = body(response).await?;
+            assert_eq!(
+                data.contains("event: response.completed"),
+                stream && !conflict
+            );
+            assert_eq!(data.contains("event: error"), stream && conflict);
+            assert_eq!(data.contains("\"call_id\":\"call\""), !conflict);
+        }
+    }
+    Ok(())
+}
+
+fn compact_progress(case: &str) -> (Vec<Value>, Vec<Value>) {
+    let mut frames = vec![json!({"type":"response.created","response":{"id":"r"}})];
+    let mut items = vec![];
+    for (index, (id, mut phase)) in [("a", "commentary"), ("b", "final_answer")]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 0 {
+            if matches!(case, "two-finals" | "late-progress") {
+                phase = "final_answer";
+            }
+            if case == "partial" {
+                phase = "partial_answer";
+            }
+        } else if case == "late-progress" {
+            phase = "commentary";
+        }
+        let mut item = json!({"id":id,"type":"message","role":if case=="role" && index==0 {"user"}else{"assistant"},"phase":phase,"status":"completed","content":[{"type":"output_text","text":if index==0{"working"}else{"answer"}}]});
+        frames.push(json!({"type":"response.output_item.added","output_index":index,"item":{"type":"message","id":id,"role":item["role"],"phase":phase}}));
+        if case == "conflict" && index == 0 {
+            item["id"] = "other".into();
+        }
+        frames.push(json!({"type":"response.output_item.done","output_index":index,"item":item}));
+        items.push(item);
+    }
+    let mut end = json!({"id":"r","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}});
+    if case == "continuing" {
+        end["end_turn"] = false.into();
+    } else if case == "ended" {
+        end["end_turn"] = true.into();
+    }
+    frames.push(json!({"type":"response.completed","response":end}));
+    (frames, items)
+}
+
+#[tokio::test]
+async fn compact_progress_and_final_require_one_trailing_assistant_answer() -> Result<()> {
+    let (handler, fake) = fixture(16)?;
+    for case in [
+        "two-finals",
+        "late-progress",
+        "partial",
+        "role",
+        "conflict",
+        "continuing",
+        "valid",
+        "ended",
+    ] {
+        let valid = matches!(case, "valid" | "ended");
+        for stream in [false, true] {
+            let (frames, items) = compact_progress(case);
+            let end = frames.last().unwrap()["response"].clone();
+            fake.next([Answer::Frames(frames)]);
+            let reply = request(
+                &handler,
+                &json!({"model":"gpt-test","input":"test","stream":stream}),
+            )
+            .await?;
+            let status = reply.status;
+            let text = body(reply).await?;
+            let result = if stream {
+                let data = text
+                    .lines()
+                    .filter_map(|s| s.strip_prefix("data: "))
+                    .next_back()
+                    .context("缺少终帧")?;
+                serde_json::from_str::<Value>(data)?["response"].clone()
+            } else {
+                assert_eq!(status, if valid { 200 } else { 502 }, "{case}: {text}");
+                serde_json::from_str(&text)?
+            };
+            if valid {
+                assert_eq!(result["output"], json!(items));
+                assert_eq!(result["usage"], end["usage"]);
+                assert_eq!(result["end_turn"], end["end_turn"]);
+            } else {
+                assert!(result["output"].is_null(), "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn end_turn_keeps_progress_separate_from_final_text_and_usage() -> Result<()> {
+    for case in [
+        "two-finals",
+        "late-progress",
+        "partial",
+        "role",
+        "conflict",
+        "valid",
+    ] {
+        let (mut frames, _) = compact_progress(case);
+        let mut end = frames.pop().unwrap();
+        end["response"]["end_turn"] = true.into();
+        let mut output = crate::wire::CompletedOutput::default();
+        let mut monitor = crate::metrics::Monitor::new(std::time::Instant::now(), 0, String::new());
+        for frame in &mut frames {
+            output.complete_envelope(frame)?;
+            monitor.observe(frame)?;
+        }
+        assert_eq!(
+            output.complete_envelope(&mut end)?,
+            case == "valid",
+            "{case}"
+        );
+        if case == "valid" {
+            monitor.observe(&end)?;
+            assert!(monitor.has_answer());
+            let report = monitor.finish()?;
+            assert_eq!(
+                (report.tokens.input, report.tokens.output),
+                (Some(1), Some(2))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_text_end_requires_a_complete_final_assistant_message() -> Result<()> {
+    let (handler, fake) = fixture(126)?;
+    for end in [
+        json!({"id":"r"}),
+        json!({"id":"r","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}),
+        json!({"id":"r","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3},"end_turn":true}),
+        json!({"id":"r","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3},"output":[]}),
+        json!({"id":"r","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3},"end_turn":true,"output":[]}),
+        json!({"id":"r","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3},"end_turn":false}),
+        json!({"id":"r","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3},"usage_metadata":{"amount":"0.125"}}),
+    ] {
+        for case in [
+            "final",
+            "unphased",
+            "commentary",
+            "partial_answer",
+            "unfinished",
+            "empty",
+            "wrong-id",
+            "wrong-role",
+            "phase-conflict",
+        ] {
+            for stream in [false, true] {
+                let final_text = (case == "final" && end["end_turn"] != false)
+                    || (case == "unphased"
+                        && end.get("usage_metadata").is_none()
+                        && end.get("end_turn").is_none()
+                        && end.get("output").is_none());
+                let mut item = json!({"type":"message","id":"msg","role":"assistant","status":"completed",
+                "phase":"final_answer","content":[{"type":"output_text","text":"confirmed"}]});
+                let mut added = json!({"type":"message","id":"msg","role":"assistant"});
+                match case {
+                    "unphased" => {
+                        item.as_object_mut().unwrap().remove("phase");
+                    }
+                    "phase-conflict" => added["phase"] = "commentary".into(),
+                    "commentary" => item["phase"] = "commentary".into(),
+                    "partial_answer" => item["phase"] = "partial_answer".into(),
+                    "unfinished" => item["status"] = "in_progress".into(),
+                    "empty" => item["content"][0]["text"] = " ".into(),
+                    "wrong-id" => item["id"] = "other".into(),
+                    "wrong-role" => item["role"] = "user".into(),
+                    _ => (),
+                }
+                fake.next([Answer::Frames(vec![
+                    json!({"type":"response.created","response":{"id":"r"}}),
+                    json!({"type":"response.output_item.added","output_index":0,"item":added}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                    json!({"type":"response.completed","response":end}),
+                ])]);
+                let reply = request(
+                    &handler,
+                    &json!({"model":"gpt-test","input":"test","stream":stream}),
+                )
+                .await?;
+                let status = reply.status;
+                let data = body(reply).await?;
+                if !stream {
+                    assert_eq!(status, if final_text { 200 } else { 502 }, "{case}: {data}");
+                }
+                let result = if stream {
+                    let frame = data
+                        .lines()
+                        .filter_map(|s| s.strip_prefix("data: "))
+                        .next_back()
+                        .context("no event")?;
+                    serde_json::from_str::<Value>(frame)?["response"].clone()
+                } else {
+                    serde_json::from_str(&data)?
+                };
+                if final_text {
+                    assert_eq!(result["output"], json!([item]));
+                    assert_eq!(result["usage"], end["usage"]);
+                    assert_eq!(result["end_turn"], end["end_turn"]);
+                    assert_eq!(result["usage_metadata"], end["usage_metadata"]);
+                } else {
+                    assert!(
+                        result["output"].is_null() || result["output"] == json!([]),
+                        "{case}: {result}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_completion_preserves_confirmed_tools_in_both_response_modes() -> Result<()> {
+    let (handler, fake) = fixture(10)?;
+    let tool = json!({"id":"item","type":"function_call","name":"view","call_id":"call","status":"completed","arguments":"{}"});
+    for end in [
+        json!({"id":"resp1"}),
+        json!({"id":"resp1","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}),
+        json!({"id":"resp1","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3},"usage_metadata":{"amount":"0.125"}}),
+        json!({"id":"resp1","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3},"input_transformations":[{"type":"reasoning","id":"rs-1","action":"removed","reason":"prefix_mismatch"}]}),
+        json!({"id":"resp1","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3},"input_transformations":[]}),
+    ] {
+        let frames = vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"item","call_id":"call","name":"view"}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":tool}),
+            json!({"type":"response.completed","response":end}),
+        ];
+        for stream in [true, false] {
+            fake.next([Answer::Frames(frames.clone())]);
+            let reply = request(
+                &handler,
+                &json!({"model":"gpt-test","input":"test","stream":stream}),
+            )
+            .await?;
+            assert_eq!(reply.status, 200);
+            let text = body(reply).await?;
+            let response = if stream {
+                let last = text
+                    .lines()
+                    .filter_map(|s| s.strip_prefix("data: "))
+                    .next_back()
+                    .context("缺少末帧")?;
+                serde_json::from_str::<Value>(last)?["response"].clone()
+            } else {
+                serde_json::from_str(&text)?
+            };
+            assert_eq!(response["output"], json!([tool]));
+            assert_eq!(response["id"], "resp1");
+            assert_eq!(response["status"], "completed");
+            assert_eq!(response["usage"], end["usage"]);
+            assert_eq!(response["usage_metadata"], end["usage_metadata"]);
+            assert_eq!(
+                response["input_transformations"],
+                end["input_transformations"]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn contradictory_completion_is_not_a_success_even_with_done_items() -> Result<()> {
+    let (handler, fake) = fixture(4)?;
+    for field in ["error", "incomplete_details"] {
+        for stream in [true, false] {
+            let mut end = json!({"type":"response.completed","response":{"id":"resp1","status":"completed","output":[]}});
+            end["response"][field] = json!({"code":"stopped"});
+            fake.next([Answer::Frames(vec![
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"item"}}),
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"item","call_id":"call","name":"view","arguments":"{}","status":"completed"}}),
+                end,
+            ])]);
+            let reply = request(
+                &handler,
+                &json!({"model":"gpt-test","input":"test","stream":stream}),
+            )
+            .await?;
+            assert_eq!(reply.status, if stream { 200 } else { 502 });
+            let text = body(reply).await?;
+            assert!(!text.contains("event: response.completed"));
+            assert_eq!(text.contains("event: error"), stream);
+        }
+    }
+    Ok(())
+}
+
 async fn send(pipe: &mut DuplexStream, data: Value) -> Result<()> {
     let bytes = data.to_string();
     pipe.write_all(format!("Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{bytes}", bytes.len()).as_bytes()).await?;
@@ -519,29 +1097,419 @@ async fn read(pipe: &mut DuplexStream) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-#[tokio::test]
-async fn bridge_registers_before_ready_and_correlates_interleaved_catalog_and_tool_calls()
--> Result<()> {
+async fn connected_bridge(
+    handler: Handler,
+) -> Result<(
+    DuplexStream,
+    DuplexStream,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
     let (mut host, pipe) = duplex(4096);
     let (input, output) = io::split(pipe);
     let (mut child, pipe) = duplex(4096);
     let (from_child, to_child) = io::split(pipe);
-    let (handler, _) = fixture(1)?;
-    let relay = bridge::run(input, output, from_child, to_child, handler);
-    let peers = async {
-        let connect = json!({"jsonrpc":"2.0","id":0,"method":"connect","params":{"clientInfo":{"applicationName":"test"}}});
-        send(&mut host, connect.clone()).await?;
-        assert_eq!(read(&mut child).await?, connect);
-        let ready = json!({"jsonrpc":"2.0","id":0,"result":{"protocolVersion":4}});
-        send(&mut child, ready.clone()).await?;
-        let registration = read(&mut child).await?;
-        assert_eq!(registration["method"], "llmInference.setProvider");
+    let relay = tokio::spawn(bridge::run(input, output, from_child, to_child, handler));
+    let connect = json!({"jsonrpc":"2.0","id":0,"method":"connect","params":{"clientInfo":{"applicationName":"test"}}});
+    send(&mut host, connect.clone()).await?;
+    assert_eq!(read(&mut child).await?, connect);
+    let ready = json!({"jsonrpc":"2.0","id":0,"result":{"protocolVersion":4}});
+    send(&mut child, ready.clone()).await?;
+    let registration = read(&mut child).await?;
+    assert_eq!(registration["method"], "llmInference.setProvider");
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":registration["id"],"result":{"success":true}}),
+    )
+    .await?;
+    assert_eq!(read(&mut host).await?, ready);
+    Ok((host, child, relay))
+}
+
+async fn enqueue_switch(
+    host: &mut DuplexStream,
+    child: &mut DuplexStream,
+    id: u64,
+    model: &str,
+) -> Result<()> {
+    send(host,json!({"jsonrpc":"2.0","id":id,"method":"session.model.switchTo","params":{"sessionId":"test","modelId":model}})).await?;
+    assert_eq!(read(child).await?["id"], id);
+    send(
+        child,
+        json!({"jsonrpc":"2.0","id":id,"result":{"deferred":true,"queueId":format!("queue-{id}")}}),
+    )
+    .await?;
+    assert_eq!(read(host).await?["result"]["deferred"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pipelined_queue_removal_does_not_reuse_the_withdrawn_fast_switch() -> Result<()> {
+    let (mut handler, _) = fixture(1)?;
+    Arc::make_mut(&mut handler.models.0)[1].supports_fast = true;
+    let picker = handler.picker.clone();
+    let (mut host, mut child, relay) = connected_bridge(handler).await?;
+    send(
+        &mut host,
+        json!({"jsonrpc":"2.0","id":1,"method":"session.model.switchTo",
+        "params":{"sessionId":"test","modelId":"gpt-test-fast"}}),
+    )
+    .await?;
+    read(&mut child).await?;
+    send(&mut host,json!({"jsonrpc":"2.0","id":2,"method":"session.queue.removeMostRecent","params":{"sessionId":"test"}})).await?;
+    read(&mut child).await?;
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":1,"result":{"deferred":true,"queueId":"prior"}}),
+    )
+    .await?;
+    read(&mut host).await?;
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":2,"result":{"removed":true}}),
+    )
+    .await?;
+    let query = tokio::time::timeout(Duration::from_secs(3), read(&mut child)).await??;
+    assert_eq!(query["method"], "session.queue.pendingItems");
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":query["id"],"result":{"items":[]}}),
+    )
+    .await?;
+    assert_eq!(read(&mut host).await?["result"]["removed"], true);
+    enqueue_switch(&mut host, &mut child, 3, "gpt-test").await?;
+    send(&mut child,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"test","event":{"type":"session.model_change","data":{"newModel":"gpt-test"}}}})).await?;
+    assert_eq!(
+        read(&mut host).await?["params"]["event"]["data"]["newModel"],
+        "gpt-test"
+    );
+    assert!(picker.speed("test", "gpt-test", true, None)?.is_none());
+    host.shutdown().await?;
+    relay.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sdk_snapshot_followed_immediately_by_a_draining_choice_cannot_reapply_fast() -> Result<()>
+{
+    for immediate in [false, true] {
+        let (mut handler, _) = fixture(1)?;
+        Arc::make_mut(&mut handler.models.0)[1].supports_fast = true;
+        let picker = handler.picker.clone();
+        let (mut host, mut child, relay) = connected_bridge(handler).await?;
+        enqueue_switch(&mut host, &mut child, 1, "gpt-6.3-astra").await?;
+        enqueue_switch(&mut host, &mut child, 2, "gpt-test").await?;
+        enqueue_switch(&mut host, &mut child, 3, "gpt-test-fast").await?;
+        send(&mut host,json!({"jsonrpc":"2.0","id":4,"method":"session.queue.moveItem","params":{"sessionId":"test","id":"queue-3","toPosition":0}})).await?;
+        read(&mut child).await?;
         send(
             &mut child,
-            json!({"jsonrpc":"2.0","id":registration["id"],"result":{"success":true}}),
+            json!({"jsonrpc":"2.0","id":4,"result":{"changed":true}}),
         )
         .await?;
-        assert_eq!(read(&mut host).await?, ready);
+        let check = read(&mut child).await?;
+        let event = |session: &str, model: &str| json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":session,"event":{"type":"session.model_change","data":{"source":"sdk","newModel":model}}}});
+        let snapshot = json!({"jsonrpc":"2.0","id":check["id"],"result":{"items":[{"id":"queue-3"},{"id":"message"},{"id":"queue-1"},{"id":"queue-2"}]}});
+        send(&mut child, snapshot).await?;
+        if !immediate {
+            assert_eq!(read(&mut host).await?["id"], 4);
+        }
+        send(&mut child, event("test", "gpt-test")).await?;
+        let mut first = read(&mut host).await?;
+        if immediate {
+            let mut second = read(&mut host).await?;
+            if first["id"] == 4 {
+                std::mem::swap(&mut first, &mut second);
+            }
+            assert_eq!(second["id"], 4);
+        }
+        send(&mut child, event("other", "gpt-test")).await?;
+        read(&mut host).await?;
+        send(&mut child, event("test", "gpt-6.3-astra")).await?;
+        read(&mut host).await?;
+        send(&mut child, event("test", "gpt-test")).await?;
+        let last = read(&mut host).await?;
+        assert_eq!(
+            last["params"]["event"]["data"]["newModel"], "gpt-test",
+            "immediate={immediate} first={first}"
+        );
+        assert!(picker.speed("test", "gpt-test", true, None)?.is_none());
+        assert_eq!(
+            first["params"]["event"]["data"]["newModel"],
+            "gpt-test-fast"
+        );
+        host.shutdown().await?;
+        relay.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_queue_retry_cannot_displace_the_newer_snapshot() -> Result<()> {
+    let (mut handler, fake) = fixture(1)?;
+    Arc::make_mut(&mut handler.models.0)[1].supports_fast = true;
+    let mut mirror = Handler::new(handler.models.clone(), handler.router.clone());
+    mirror.picker = handler.picker.clone();
+    let (mut host, mut child, relay) = connected_bridge(handler).await?;
+    enqueue_switch(&mut host, &mut child, 1, "gpt-test-fast").await?;
+    let mut queries = vec![];
+    for id in [2, 3] {
+        send(&mut host,json!({"jsonrpc":"2.0","id":id,"method":"session.queue.removeMostRecent","params":{"sessionId":"test"}})).await?;
+        assert_eq!(read(&mut child).await?["id"], id);
+        send(
+            &mut child,
+            json!({"jsonrpc":"2.0","id":id,"result":{"removed":true}}),
+        )
+        .await?;
+        let q = tokio::time::timeout(Duration::from_secs(2), read(&mut child)).await??;
+        assert_eq!(q["method"], "session.queue.pendingItems");
+        assert_eq!(q["params"], json!({"sessionId":"test"}));
+        queries.push(q["id"].clone());
+    }
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":queries[0],"error":{"code":-32603,"message":"busy"}}),
+    )
+    .await?;
+    let retry = tokio::time::timeout(Duration::from_secs(2), read(&mut child)).await??;
+    assert_eq!(retry["method"], "session.queue.pendingItems");
+    for (query, reply) in [(&queries[1], 3), (&retry["id"], 2)] {
+        send(
+            &mut child,
+            json!({"jsonrpc":"2.0","id":query,"result":{"items":[{"id":"queue-1"}]}}),
+        )
+        .await?;
+        assert_eq!(read(&mut host).await?["id"], reply);
+    }
+    send(&mut child,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"test","event":{"type":"session.model_change","data":{"source":"sdk","newModel":"gpt-test"}}}})).await?;
+    let projected = read(&mut host).await?;
+    assert_eq!(
+        projected["params"]["event"]["data"]["newModel"],
+        "gpt-test-fast"
+    );
+    let (req, mut ctx) = http_handler_inputs(
+        "test",
+        "POST",
+        "https://api.githubcopilot.com/responses",
+        http::HeaderMap::new(),
+        json!({"model":"gpt-test","input":"after drain","stream":false}).to_string(),
+    );
+    ctx.session_id = Some("test".into());
+    ctx.agent_invocation_id = Some("turn".into());
+    ctx.interaction_type = Some("conversation".into());
+    let reply = mirror.send_request(req, &ctx).await?;
+    assert_eq!(reply.status, 200);
+    assert_eq!(fake.log.lock()[0]["service_tier"], "priority");
+    host.shutdown().await?;
+    relay.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn moved_queue_does_not_restore_priority_from_a_stale_snapshot() -> Result<()> {
+    let (mut handler, _) = fixture(1)?;
+    Arc::make_mut(&mut handler.models.0)[1].supports_fast = true;
+    let picker = handler.picker.clone();
+    let (mut host, mut child, relay) = connected_bridge(handler).await?;
+    enqueue_switch(&mut host, &mut child, 1, "gpt-test-fast").await?;
+    enqueue_switch(&mut host, &mut child, 2, "gpt-test").await?;
+    send(&mut host,json!({"jsonrpc":"2.0","id":3,"method":"session.queue.pendingItems","params":{"sessionId":"test"}})).await?;
+    read(&mut child).await?;
+    send(&mut host,json!({"jsonrpc":"2.0","id":4,"method":"session.queue.moveItem","params":{"sessionId":"test","id":"queue-2","toPosition":0}})).await?;
+    read(&mut child).await?;
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":4,"result":{"changed":true}}),
+    )
+    .await?;
+    let check = read(&mut child).await?;
+    assert_eq!(check["method"], "session.queue.pendingItems");
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":3,"result":{"items":[{"id":"queue-1"},{"id":"queue-2"}]}}),
+    )
+    .await?;
+    assert_eq!(read(&mut host).await?["id"], 3);
+    let event = json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"test","event":{"type":"session.model_change","data":{"source":"sdk","newModel":"gpt-test"}}}});
+    send(&mut child, event.clone()).await?;
+    assert_eq!(
+        read(&mut host).await?["params"]["event"]["data"]["newModel"],
+        "gpt-test"
+    );
+    assert!(picker.speed("test", "gpt-test", true, None)?.is_none());
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":check["id"],"result":{"items":[{"id":"queue-1"}]}}),
+    )
+    .await?;
+    assert_eq!(read(&mut host).await?["id"], 4);
+    send(&mut child, event).await?;
+    assert_eq!(
+        read(&mut host).await?["params"]["event"]["data"]["newModel"],
+        "gpt-test-fast"
+    );
+    host.shutdown().await?;
+    relay.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertain_queue_removal_does_not_promote_standard_to_priority() -> Result<()> {
+    for (retry, kept) in [(false, false), (true, false), (true, true), (false, true)] {
+        let (mut handler, _) = fixture(1)?;
+        Arc::make_mut(&mut handler.models.0)[1].supports_fast = true;
+        let picker = handler.picker.clone();
+        let (mut host, mut child, relay) = connected_bridge(handler).await?;
+        enqueue_switch(&mut host, &mut child, 1, "gpt-test-fast").await?;
+        send(&mut host,json!({"jsonrpc":"2.0","id":2,"method":"session.queue.removeMostRecent","params":{"sessionId":"test"}})).await?;
+        read(&mut child).await?;
+        send(
+            &mut child,
+            json!({"jsonrpc":"2.0","id":2,"result":{"removed":true}}),
+        )
+        .await?;
+        let check = read(&mut child).await?;
+        assert_eq!(check["method"], "session.queue.pendingItems");
+        if !retry || kept {
+            send(&mut child,json!({"jsonrpc":"2.0","id":check["id"],"error":{"code":-32603,"message":"temporary"}})).await?;
+        }
+        let again = tokio::time::timeout(Duration::from_secs(5), read(&mut child)).await??;
+        assert_eq!(again["method"], "session.queue.pendingItems");
+        let items = if kept {
+            json!([{"id":"queue-1"}])
+        } else {
+            json!([])
+        };
+        if retry {
+            send(
+                &mut child,
+                json!({"jsonrpc":"2.0","id":again["id"],"result":{"items":items}}),
+            )
+            .await?;
+        } else {
+            send(&mut child,json!({"jsonrpc":"2.0","id":again["id"],"error":{"code":-32603,"message":"still unavailable"}})).await?;
+        }
+        assert_eq!(read(&mut host).await?["result"]["removed"], true);
+        if !kept {
+            enqueue_switch(&mut host, &mut child, 3, "gpt-test").await?;
+        } else if !retry {
+            send(&mut host,json!({"jsonrpc":"2.0","id":4,"method":"session.queue.pendingItems","params":{"sessionId":"test"}})).await?;
+            read(&mut child).await?;
+            send(
+                &mut child,
+                json!({"jsonrpc":"2.0","id":4,"result":{"items":items}}),
+            )
+            .await?;
+            read(&mut host).await?;
+        }
+        send(&mut child,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"test","event":{"type":"session.model_change","data":{"newModel":"gpt-test"}}}})).await?;
+        let event = read(&mut host).await?;
+        assert_eq!(
+            picker
+                .speed("test", "gpt-test", true, None)?
+                .is_some_and(|s| s.priority),
+            kept,
+            "{event}"
+        );
+        host.shutdown().await?;
+        relay.await??;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn selection_store_failure_is_scoped_to_the_request_or_event() -> Result<()> {
+    for method in [
+        "session.model.switchTo",
+        "session.model.switchFusionTier",
+        "queued",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (mut handler, _) = fixture(1)?;
+        Arc::make_mut(&mut handler.models.0)[1].supports_fast = true;
+        handler.picker = Arc::new(picker::Picker::persistent(dir.path().into()));
+        let picker = handler.picker.clone();
+        let mut params = json!({"sessionId":"test","model":"hydra-gpt-fusion"});
+        let initial = picker
+            .prepare(&handler.models, "session.create", &mut params)?
+            .unwrap();
+        picker.commit("test", initial.choice)?;
+        let path = dir.path().join(crate::wire::digest("test"));
+        std::fs::rename(&path, dir.path().join("original"))?;
+        std::fs::create_dir(&path)?;
+        let (mut host, mut child, relay) = connected_bridge(handler).await?;
+        if method == "queued" {
+            enqueue_switch(&mut host, &mut child, 1, "gpt-test-fast").await?;
+            send(&mut child,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"test","event":{"type":"session.model_change","data":{"newModel":"gpt-test"}}}})).await?;
+        } else {
+            let (params, result) = if method == "session.model.switchTo" {
+                (
+                    json!({"sessionId":"test","modelId":"gpt-test-fast"}),
+                    json!({"status":"applied","modelId":"gpt-test"}),
+                )
+            } else {
+                (
+                    json!({"sessionId":"test","fusionTier":"max"}),
+                    json!({"status":"pending","pendingFusionTier":"max"}),
+                )
+            };
+            send(
+                &mut host,
+                json!({"jsonrpc":"2.0","method":method,"id":1,"params":params}),
+            )
+            .await?;
+            read(&mut child).await?;
+            send(&mut child, json!({"jsonrpc":"2.0","id":1,"result":result})).await?;
+        }
+        let reply = read(&mut host).await?;
+        if method == "queued" {
+            assert_eq!(reply["params"]["event"]["type"], "session.warning");
+            assert_eq!(
+                read(&mut host).await?["params"]["event"]["data"]["newModel"],
+                "gpt-test"
+            );
+        } else {
+            assert_eq!(reply["error"]["code"], -32603);
+        }
+        assert!(picker.current("test").is_none());
+        if method == "session.model.switchFusionTier" {
+            send(&mut host,json!({"jsonrpc":"2.0","id":3,"method":"session.delete","params":{"sessionId":"test"}})).await?;
+            assert_eq!(read(&mut child).await?["method"], "session.delete");
+            send(
+                &mut child,
+                json!({"jsonrpc":"2.0","id":3,"result":{"success":true}}),
+            )
+            .await?;
+            let deleted = read(&mut host).await?;
+            assert_eq!(deleted["error"]["code"], -32603);
+            assert!(
+                deleted["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("已删除") && s.contains("偏好"))
+            );
+        }
+        send(&mut host,json!({"jsonrpc":"2.0","id":2,"method":"session.model.getCurrent","params":{"sessionId":"other"}})).await?;
+        assert_eq!(read(&mut child).await?["id"], 2);
+        send(
+            &mut child,
+            json!({"jsonrpc":"2.0","id":2,"result":{"modelId":"gpt-test"}}),
+        )
+        .await?;
+        assert_eq!(read(&mut host).await?["result"]["modelId"], "gpt-test");
+        host.shutdown().await?;
+        relay.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_registers_before_ready_and_correlates_interleaved_catalog_and_tool_calls()
+-> Result<()> {
+    let (mut handler, _) = fixture(1)?;
+    Arc::make_mut(&mut handler.models.0)[1].supports_fast = true;
+    let picker = handler.picker.clone();
+    let (mut host, mut child, relay) = connected_bridge(handler).await?;
+    let peers = async {
         send(
             &mut host,
             json!({"jsonrpc":"2.0","id":1,"method":"models.list","params":{}}),
@@ -558,7 +1526,7 @@ async fn bridge_registers_before_ready_and_correlates_interleaved_catalog_and_to
         let result = read(&mut host).await?;
         assert_eq!(
             result["result"]["models"],
-            json!([{"id":"gemini"},{"id":"gpt-test"}])
+            json!([{"id":"gemini"},{"id":"gpt-test"},{"id":"gpt-test-fast"}])
         );
         let sync = json!({"jsonrpc":"2.0","id":4,"method":"session.provider.sync","params":{"providers":[],"models":[]}});
         send(&mut host, sync.clone()).await?;
@@ -619,11 +1587,158 @@ async fn bridge_registers_before_ready_and_correlates_interleaved_catalog_and_to
             "event":{"type":"session.model_change","data":{"newModel":"gpt-test"}}}});
         send(&mut child, event.clone()).await?;
         assert_eq!(read(&mut host).await?, event);
+        send(
+            &mut host,
+            json!({"jsonrpc":"2.0","id":11,"method":"session.model.switchTo",
+            "params":{"sessionId":"test","modelId":"hydra-gpt-fusion"}}),
+        )
+        .await?;
+        read(&mut child).await?;
+        send(
+            &mut child,
+            json!({"jsonrpc":"2.0","id":11,"result":{"status":"applied","modelId":"auto"}}),
+        )
+        .await?;
+        read(&mut host).await?;
+        assert!(picker.current("test").unwrap().fusion());
+        for (agent, tier) in [
+            (json!("child"), Some(json!("intelligence"))),
+            (Value::Null, Some(json!("unknown-tier"))),
+            (json!("child"), Some(Value::Null)),
+            (Value::Null, None),
+        ] {
+            let mut data = json!({"source":"sdk","previousModel":"auto","newModel":"auto","previousAutoTier":"hydrafusion"});
+            if let Some(tier) = tier {
+                data["autoTier"] = tier;
+            }
+            send(
+                &mut child,
+                json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"test",
+                "event":{"type":"session.model_change","agentId":agent,"data":data}}}),
+            )
+            .await?;
+            read(&mut host).await?;
+            assert_eq!(picker.current("test").unwrap().tier(), Some("high"));
+        }
+        for (id, result) in [
+            (41, json!({"error":{"code":-32602,"message":"rejected"}})),
+            (
+                42,
+                json!({"result":{"status":"failed","pendingFusionTier":"max"}}),
+            ),
+            (
+                43,
+                json!({"result":{"status":"pending","pendingFusionTier":"max","effectiveFusionTier":"high"}}),
+            ),
+        ] {
+            send(
+                &mut host,
+                json!({"jsonrpc":"2.0","id":id,"method":"session.model.switchFusionTier",
+                "params":{"sessionId":"test","fusionTier":"max"}}),
+            )
+            .await?;
+            read(&mut child).await?;
+            assert_eq!(picker.current("test").unwrap().tier(), Some("high"));
+            let mut response = result;
+            response["jsonrpc"] = "2.0".into();
+            response["id"] = id.into();
+            send(&mut child, response.clone()).await?;
+            assert_eq!(read(&mut host).await?, response);
+            assert_eq!(
+                picker.current("test").unwrap().tier(),
+                Some(if id == 43 { "max" } else { "high" })
+            );
+        }
+        send(
+            &mut host,
+            json!({"jsonrpc":"2.0","id":12,"method":"session.model.switchTo",
+            "params":{"sessionId":"test","modelId":"gpt-test-fast"}}),
+        )
+        .await?;
+        assert_eq!(read(&mut child).await?["params"]["modelId"], "gpt-test");
+        send(&mut child, event.clone()).await?;
+        assert_eq!(
+            read(&mut host).await?["params"]["event"]["data"]["newModel"],
+            "gpt-test-fast"
+        );
+        send(&mut child, json!({"jsonrpc":"2.0","id":12,"result":{"status":"applied","modelId":"auto","deferred":true,"queueId":"done"}})).await?;
+        read(&mut host).await?;
+        assert!(
+            picker
+                .current("test")
+                .is_some_and(|c| c.fast() && !c.fusion())
+        );
+        // 失败中断不清队列；成功回执也不能清掉中断请求之后才入队的切换。
+        for (id, interrupted) in [(20, false), (30, true)] {
+            let enqueue = |id, model| {
+                json!({"jsonrpc":"2.0","id":id,"method":"session.model.switchTo",
+                "params":{"sessionId":"test","modelId":model}})
+            };
+            send(&mut host, enqueue(id, "gpt-test")).await?;
+            read(&mut child).await?;
+            send(
+                &mut child,
+                json!({"jsonrpc":"2.0","id":id,"result":{"deferred":true,"queueId":"prior"}}),
+            )
+            .await?;
+            read(&mut host).await?;
+            send(&mut host,json!({"jsonrpc":"2.0","id":id+1,"method":"session.interruptMainTurn","params":{"sessionId":"test"}})).await?;
+            read(&mut child).await?;
+            if interrupted {
+                send(&mut host, enqueue(id + 2, "gpt-test-fast")).await?;
+                read(&mut child).await?;
+                send(
+                    &mut child,
+                    json!({"jsonrpc":"2.0","id":id+2,"result":{"deferred":true,"queueId":"later"}}),
+                )
+                .await?;
+                read(&mut host).await?;
+            }
+            send(
+                &mut child,
+                json!({"jsonrpc":"2.0","id":id+1,"result":{"interrupted":interrupted}}),
+            )
+            .await?;
+            read(&mut host).await?;
+            send(&mut child, event.clone()).await?;
+            read(&mut host).await?;
+            assert_eq!(picker.current("test").unwrap().fast(), interrupted);
+        }
+        for (id, model, reply) in [
+            (50, "gpt-test", json!({"result":{"removed":false}})),
+            (
+                60,
+                "gpt-test-fast",
+                json!({"error":{"code":-32602,"message":"rejected"}}),
+            ),
+        ] {
+            send(&mut host,json!({"jsonrpc":"2.0","id":id,"method":"session.model.switchTo","params":{"sessionId":"test","modelId":model}})).await?;
+            read(&mut child).await?;
+            send(
+                &mut child,
+                json!({"jsonrpc":"2.0","id":id,"result":{"deferred":true,"queueId":"kept"}}),
+            )
+            .await?;
+            read(&mut host).await?;
+            send(&mut host,json!({"jsonrpc":"2.0","id":id+1,"method":"session.queue.removeMostRecent","params":{"sessionId":"test"}})).await?;
+            read(&mut child).await?;
+            let mut response = reply;
+            response["id"] = (id + 1).into();
+            response["jsonrpc"] = "2.0".into();
+            send(&mut child, response.clone()).await?;
+            assert_eq!(read(&mut host).await?, response);
+            send(&mut child, event.clone()).await?;
+            assert_eq!(
+                read(&mut host).await?["params"]["event"]["data"]["newModel"],
+                model
+            );
+        }
         host.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
     tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::try_join!(relay, peers)
+        peers.await?;
+        relay.await?
     })
     .await??;
     Ok(())

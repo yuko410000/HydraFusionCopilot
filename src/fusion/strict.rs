@@ -3,85 +3,41 @@
 use super::{Progress, Recovery, SessionRoute, plan};
 use anyhow::{Context, Result, ensure};
 use copilot_sdk::{
-    CopilotHttpResponse, FusionTier,
-    rpc::{
-        EventLogReadRequest, EventsReadDirection, HistoryTruncateRequest,
-        ModelSetAllowedModelsRequest,
-    },
-    session::Session,
-    types::SessionEventWithMetadata,
+    CopilotHttpResponse, FusionTier, rpc::ModelSetAllowedModelsRequest, session::Session,
 };
 use serde_json::Value;
 
-// A denied plan still appends a user message. Retract only the unexecuted
-// SDK attempt that we own. Never match on prompt text alone: a user may
-// deliberately repeat a question. Unknown events must preserve history.
-pub(super) fn rejected_suffix<'a>(
-    page: &'a [SessionEventWithMetadata],
-    tag: &str,
-    hash: &str,
-) -> Option<&'a str> {
-    let i = page.iter().rposition(|row| {
-        let e = &row.event;
-        e.event_type == "user.message"
-            && e.data["clientTurnId"] == tag
-            && !e.id.is_empty()
-            && e.data["content"]
-                .as_str()
-                .is_some_and(|t| super::digest(t) == hash)
-    })?;
-    let rejected = &page[i..];
-    if rejected.iter().any(|row| {
-        row.checkpoint == Some(true)
-            || row.event.agent_id.is_some()
-            || row.event.ephemeral == Some(true)
-    }) {
-        return None;
-    }
-    let rest = &rejected[1..];
-    (rest
-        .iter()
-        .any(|row| row.event.event_type == "session.error")
-        && rest.iter().all(|row| {
-            matches!(
-                row.event.event_type.as_str(),
-                "system.message"
-                    | "assistant.turn_start"
-                    | "assistant.turn_end"
-                    | "session.error"
-                    | "assistant.fusion_phase_failed"
-                    | "session.usage_checkpoint"
-            )
-        }))
-    .then_some(page[i].event.id.as_str())
-}
+#[cfg(test)]
+pub(super) use crate::history::rejected_suffix;
+
+#[derive(Debug, thiserror::Error)]
+#[error("无法切换原生 Fusion 档位，已撤回未执行的原题并保留原会话")]
+pub(crate) struct TierRejectedAfterRetraction;
+
+#[derive(Debug, thiserror::Error)]
+#[error("无法读取原生 Fusion 模型目录或档位，未派发新消息")]
+pub(crate) struct ModelReadRejected;
 
 impl SessionRoute {
-    pub async fn configure(&mut self, session: &Session) -> Result<()> {
+    pub async fn configure(
+        &mut self,
+        session: &Session,
+        retracted_before_switch: &mut bool,
+    ) -> Result<()> {
         if !self.strict {
             return Ok(());
         }
-        if let Some(rejected) = self.resume.as_ref().and_then(|r| r.alternate.as_ref()) {
-            let page = session
-                .rpc()
-                .event_log()
-                .read(EventLogReadRequest {
-                    direction: Some(EventsReadDirection::Backward),
-                    max: Some(24),
-                    ..Default::default()
-                })
-                .await
-                .context("无法确认被拒绝的路由记录")?;
-            let event_id = rejected_suffix(&page.events, &rejected.turn, &self.prompt)
-                .context("Fusion 原会话已发生其他操作，保留历史并停止重排")?
-                .to_owned();
-            let result = session
-                .rpc()
-                .history()
-                .truncate(HistoryTruncateRequest { event_id })
-                .await
-                .context("无法撤回未执行的路由，已停止重复提交")?;
-            ensure!(result.events_removed > 0, "未能确认撤回未执行的路由");
+        let alternate = self.resume.as_ref().and_then(|r| r.alternate.as_ref());
+        if let Some(rejected) = alternate {
+            crate::history::retract_rejected(
+                session,
+                &rejected.turn,
+                &self.prompt,
+                Some("request_stopped"),
+                None,
+            )
+            .await
+            .context("Fusion 无法撤回未执行的路由，已停止重排")?;
         }
         let mut ids = self.models.keys().cloned().collect::<Vec<_>>();
         ids.sort_unstable();
@@ -104,7 +60,39 @@ impl SessionRoute {
         self.models.retain(|id, _| allowed.contains(id));
         // Resolving metadata is necessary after a cold resume. The SDK
         // stages the tier for the *next* user turn, so check pending first.
-        let list = session.rpc().model().list().await?;
+        // 仅在撤回已确认且只读查询尚未结束时，取消能证明没有第二次派发或换档。
+        *retracted_before_switch = alternate.is_some();
+        let rejected_read = |error: &copilot_sdk::Error| {
+            alternate.is_none() && error.rpc_code().is_some() && !error.is_transport_failure()
+        };
+        let list = match session.rpc().model().list().await {
+            Ok(list) => list,
+            Err(error)
+                if let Some(prior) = alternate
+                    && error.rpc_code().is_some()
+                    && !error.is_transport_failure()
+                    && let Ok(after) = session.rpc().model().get_current().await
+                    && after.model_id.as_deref() == Some("auto")
+                    && after.auto_tier.as_ref().map(|tier| tier.as_str())
+                        == Some(if prior.from_max {
+                            "hydrafusion-max"
+                        } else {
+                            "hydrafusion"
+                        })
+                    && after
+                        .fusion_tier
+                        .as_deref()
+                        .is_none_or(|tier| tier == if prior.from_max { "max" } else { "high" })
+                    && after.pending_auto_tier.is_none()
+                    && after.activating_auto_tier.is_none() =>
+            {
+                return Err(anyhow::Error::new(error).context(TierRejectedAfterRetraction));
+            }
+            Err(error) if rejected_read(&error) => {
+                return Err(anyhow::Error::new(error).context(ModelReadRejected));
+            }
+            Err(error) => return Err(error.into()),
+        };
         ensure!(
             !list.list.is_empty()
                 && list.list.iter().all(|m| m["id"]
@@ -119,7 +107,13 @@ impl SessionRoute {
         }
         // A successful Max turn already has a warm root. Let GitHub re-evaluate
         // the new prompt there, rather than resetting to High on every turn.
-        let current = session.rpc().model().get_current().await?;
+        let current = match session.rpc().model().get_current().await {
+            Err(error) if rejected_read(&error) => {
+                return Err(anyhow::Error::new(error).context(ModelReadRejected));
+            }
+            result => result?,
+        };
+        *retracted_before_switch = false;
         let enabled = |name: &str| {
             list.auto.as_ref().is_some_and(|auto| {
                 auto.tiers.iter().any(|t| {
@@ -148,10 +142,23 @@ impl SessionRoute {
             || current.pending_auto_tier.is_some()
             || current.activating_auto_tier.is_some()
         {
-            let selected = session
-                .set_fusion_tier(tier)
-                .await
-                .context("无法切换原生 Fusion 档位")?;
+            let selected = match session.set_fusion_tier(tier).await {
+                Ok(selected) => selected,
+                Err(error)
+                    if alternate.is_some()
+                        && !error.is_transport_failure()
+                        && let Ok(after) = session.rpc().model().get_current().await
+                        && after.model_id.is_some()
+                        && after.model_id == current.model_id
+                        && after.fusion_tier.is_some()
+                        && after.fusion_tier == current.fusion_tier
+                        && after.pending_auto_tier.is_none()
+                        && after.activating_auto_tier.is_none() =>
+                {
+                    return Err(anyhow::Error::new(error).context(TierRejectedAfterRetraction));
+                }
+                Err(error) => return Err(error).context("无法切换原生 Fusion 档位"),
+            };
             ensure!(
                 selected
                     .pending_fusion_tier

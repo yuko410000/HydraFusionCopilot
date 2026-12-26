@@ -21,7 +21,7 @@ function Confirm-UpstreamSource([string]$Name,[string]$Origin,[string]$Tag,[stri
         $patch = Join-Path $root 'patches\codex-copilot-stream.patch'
         $expected = @{
             'codex-rs/codex-api/src/endpoint/responses.rs' = 'c0d942603ccf05940725a2817a3e69e5afa6af67'
-            'codex-rs/codex-api/src/endpoint/responses_websocket.rs' = '595f7cd0b91877f76b7a156108827ddcdf85dfb0'
+            'codex-rs/codex-api/src/endpoint/responses_websocket.rs' = 'e95d87e041af03fe8778b4986df4000f600f968f'
             'codex-rs/codex-client/src/sse.rs' = '8317e17c953e5c5ca02d57f6e500dd2b4bf5bc75'
         }
     } else {
@@ -52,7 +52,7 @@ Confirm-UpstreamSource 'codex' 'https://github.com/openai/codex.git' 'rust-v0.18
 Confirm-UpstreamSource 'copilot-sdk' 'https://github.com/microsoft/copilot-sdk.git' 'v2.0.16' '14faabdd6c979854d1302eb4468a48efbfb810c4'
 if (-not $SourceOnly) {
     $runtime = Join-Path $root '.tools\copilot'
-    if ($Offline -and -not $RuntimeArchive -and -not (Test-Path -LiteralPath $runtime)) {
+    if ($Offline -and [string]::IsNullOrWhiteSpace($RuntimeArchive) -and -not (Test-Path -LiteralPath $runtime)) {
         throw 'Offline setup requires -RuntimeArchive or the verified runtime.'
     }
     & (Join-Path $PSScriptRoot 'install-runtime.ps1') -Destination $runtime -Archive $RuntimeArchive
