@@ -60,6 +60,7 @@ pub(crate) struct Prepared {
 }
 pub(crate) struct Download {
     stream: Transport,
+    pub(crate) service_tier: Option<String>,
     pub monitor: Monitor,
     pub prefix: Prefix,
     prev: Instant,
@@ -136,6 +137,7 @@ impl Prepared {
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Ok(Download {
             stream,
+            service_tier: None,
             monitor,
             prefix: self.prefix,
             prev: Instant::now(),
@@ -151,6 +153,30 @@ impl Download {
         if self.monitor.complete() {
             return Ok(None);
         }
+        let (_, frame) = self.read_frame(events, main).await?;
+        Ok(Some(frame))
+    }
+
+    // 原生 Runtime 也会发非流式请求。上游仍用同一条流，只交付经校验的最终响应。
+    pub(crate) async fn read_response(&mut self) -> Result<Bytes> {
+        let (events, _) = crate::events::channel();
+        loop {
+            let (event, _) = self.read_frame(&events, false).await?;
+            if self.monitor.complete() {
+                let response = &event["response"];
+                ensure!(
+                    response["status"] == "completed"
+                        && response["output"].is_array()
+                        && response["error"].is_null()
+                        && response["incomplete_details"].is_null(),
+                    "未收到完整的 Responses 结果"
+                );
+                return Ok(Bytes::from(serde_json::to_vec(response)?));
+            }
+        }
+    }
+
+    async fn read_frame(&mut self, events: &Events, main: bool) -> Result<(Value, Bytes)> {
         let next = {
             // A UI tick must never cancel and restart Codex's pending
             // websocket read. In particular that would reset its idle timer.
@@ -199,6 +225,9 @@ impl Download {
             .context("上游事件类型无效")?;
         self.monitor.observe(&event)?;
         if self.monitor.complete() {
+            self.service_tier = event["response"]["service_tier"]
+                .as_str()
+                .map(str::to_owned);
             self.stream.complete(&event["response"]);
         }
         if main {
@@ -217,8 +246,7 @@ impl Download {
         }
         out.push('\n');
         self.monitor.report.bytes += out.len() as u64;
-        let bytes = Bytes::from(out);
-        Ok(Some(bytes))
+        Ok((event, Bytes::from(out)))
     }
 }
 pub struct Router {

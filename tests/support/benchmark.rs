@@ -1,7 +1,7 @@
 //! Offline normalization, cache comparison and stream assembly. No network.
 use crate::support;
 use anyhow::Result;
-use copilot_codex_cli::{
+use hydra_fusion_copilot::{
     events,
     router::{Branch, Router, Turn},
 };

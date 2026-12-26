@@ -45,7 +45,7 @@ pub async fn serve(services: Arc<Services>, integration: Integration, port: u16)
         std::io::stdout().is_terminal(),
         "请在交互终端启动 Agent Host，连接凭据不会写入日志"
     );
-    eprintln!("Copilot-Codex · 正在启动本机 Agent Host，检查已登录的订阅…");
+    eprintln!("HydraFusionCopilot · 正在启动本机 Agent Host，检查已登录的订阅…");
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
         .await
         .context("本机端口不可用，请检查是否已有宿主在运行")?;
@@ -323,7 +323,7 @@ impl Peer {
             }
             return Ok(
                 json!({"protocolVersion":version,"serverSeq":seq,"defaultDirectory":h.dir,
-                "serverInfo":{"name":"Copilot-Codex-Cli","version":env!("CARGO_PKG_VERSION")},
+                "serverInfo":{"name":"HydraFusionCopilot","version":env!("CARGO_PKG_VERSION")},
                 "environment":{"pathStyle":"windows"},"snapshots":snapshots}),
             );
         }

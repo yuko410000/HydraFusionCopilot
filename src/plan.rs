@@ -26,7 +26,7 @@ pub use socket::{Transport, TurnLink};
 const IDLE: Duration = Duration::from_secs(180);
 fn provider() -> Provider {
     Provider {
-        name: "Copilot-Codex-Cli".into(),
+        name: env!("CARGO_PKG_NAME").into(),
         base_url: RESOURCE.into(),
         query_params: None,
         headers: HeaderMap::new(),
@@ -56,11 +56,16 @@ pub struct Plan {
 impl Plan {
     pub fn new(auth: Auth, http: reqwest::Client) -> Result<Self> {
         let account = auth.account()?;
-        Ok(Self {
+        Ok(Self::for_account(auth, http, account))
+    }
+    // VS Code 启动普通 Copilot 会话时不读取授权。首次模型调用时
+    // Auth::access 会重新核对 setup 绑定的账号，再获取或刷新令牌。
+    pub(crate) fn for_account(auth: Auth, http: reqwest::Client, account: String) -> Self {
+        Self {
             auth,
             account,
             transport: ReqwestTransport::new(http).without_request_logging(),
-        })
+        }
     }
     pub fn account(&self) -> &str {
         &self.account

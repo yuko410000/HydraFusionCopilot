@@ -1,12 +1,12 @@
 //! Exercise Copilot's own extension points against disposable local fixtures.
 use anyhow::{Result, ensure};
-use copilot_codex_cli::{
-    agent::{Controls, Integration, Mode},
-    runtime,
-};
 use copilot_sdk::{
     PermissionRequestData, PermissionRequestKind, RequestId, SessionId,
     handler::{PermissionHandler, PermissionResult},
+};
+use hydra_fusion_copilot::{
+    agent::{Controls, Integration, Mode},
+    runtime,
 };
 use serde_json::json;
 use std::{fs, sync::Arc, time::Duration};
@@ -77,7 +77,7 @@ async fn explicit_mcp_skill_and_agent() -> Result<()> {
     };
     let client = runtime::tools(home.path(), cwd).await?;
     let exercise = async {
-        let p=copilot_codex_cli::catalog::catalog(&json!({"models":[{"slug":"gpt-6.3-astra","visibility":"list","context_window":272000}]}))?[0].profile("272k","auto")?;
+        let p=hydra_fusion_copilot::catalog::catalog(&json!({"models":[{"slug":"gpt-6.3-astra","visibility":"list","context_window":272000}]}))?[0].profile("272k","auto")?;
         let s = controls
             .open(
                 &client,

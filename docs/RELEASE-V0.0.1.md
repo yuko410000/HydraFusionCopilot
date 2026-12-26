@@ -28,4 +28,4 @@
 
 本版使用官方 SDK 与单独下载的 Runtime。真实 GitHub 账号已验证登录、模型目录及原生 Fusion 路由，GitHub 模型推理仍使用模拟结果验证。ChatGPT 订阅已验证真实工具回传及连续两次修改。摘要语言、服务速度和缓存命中因模型及服务端状态而异。试用包不包含通过 ChatGPT 订阅运行 Fusion 的实验功能。
 
-[完整说明](https://github.com/yuko410000/Copilot-Codex-Cli/blob/V0.0.1/README.md) · [兼容范围和排错](https://github.com/yuko410000/Copilot-Codex-Cli/blob/V0.0.1/docs/COMPATIBILITY.md)
+[完整说明](https://github.com/yuko410000/HydraFusionCopilot/blob/V0.0.1/README.md) · [兼容范围和排错](https://github.com/yuko410000/HydraFusionCopilot/blob/V0.0.1/docs/COMPATIBILITY.md)

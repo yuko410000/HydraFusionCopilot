@@ -1,15 +1,15 @@
 use crate::support;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use copilot_codex_cli::{
+use copilot_sdk::{
+    Attachment, PermissionRequestData, PermissionRequestKind, RequestId, SessionId,
+    handler::{PermissionHandler, PermissionResult},
+};
+use hydra_fusion_copilot::{
     agent::Controls,
     engine::{Conversation, Services, Source},
     events,
     storage::Record,
-};
-use copilot_sdk::{
-    Attachment, PermissionRequestData, PermissionRequestKind, RequestId, SessionId,
-    handler::{PermissionHandler, PermissionResult},
 };
 use std::{
     sync::{
@@ -66,7 +66,7 @@ async fn read_permission_only_allows_local_files() -> Result<()> {
     if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("metadata-only") {
         return Ok(());
     }
-    use copilot_codex_cli::permission::Terminal;
+    use hydra_fusion_copilot::permission::Terminal;
     let home = tempfile::tempdir()?;
     let cwd = tempfile::tempdir()?;
     let file = cwd.path().join("sample.txt");
@@ -82,7 +82,7 @@ async fn read_permission_only_allows_local_files() -> Result<()> {
         interactive: false,
         permissions: terminal.clone(),
         input: None,
-        integration: copilot_codex_cli::agent::Integration {
+        integration: hydra_fusion_copilot::agent::Integration {
             available_tools: Some(vec!["view".into()]),
             ..Default::default()
         },
@@ -330,7 +330,7 @@ async fn native_execution_isolation_and_recovery() -> Result<()> {
             token.cancel()
         }
     );
-    assert!(r.unwrap_err().is::<copilot_codex_cli::chat::Interrupted>());
+    assert!(r.unwrap_err().is::<hydra_fusion_copilot::chat::Interrupted>());
     assert_eq!(fake.log.lock().len(), n + 1);
     fake.next([Answer::Error(
         "HTTP 429 subscription_sharing_usage_limit_exceeded",

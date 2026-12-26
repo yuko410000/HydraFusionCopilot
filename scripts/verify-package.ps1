@@ -5,7 +5,7 @@ $root = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).ProviderP
 $dist = Join-Path $root 'dist'
 $tgz = (Resolve-Path -LiteralPath $RuntimeArchive).ProviderPath
 $line = (Get-Content -Raw -LiteralPath (Join-Path $dist 'SHA256SUMS.txt')).Trim()
-if ($line -notmatch '^([a-f0-9]{64})  (Copilot-Codex-Cli-V[0-9]+\.[0-9]+\.[0-9]+-windows-x64\.zip)$') {
+if ($line -notmatch '^([a-f0-9]{64})  (HydraFusionCopilot-V[0-9]+\.[0-9]+\.[0-9]+-windows-x64\.zip)$') {
     throw 'Invalid checksum file.'
 }
 $expected = $Matches[1]
@@ -13,7 +13,7 @@ $zip = Join-Path $dist $Matches[2]
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {throw 'ZIP checksum mismatch.'}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $entries = @('LICENSE','README.md','THIRD_PARTY_NOTICES.md','THIRD_PARTY_LICENSES.txt',
-    'copilot-codex-cli.exe','install-runtime.ps1','docs/COMPATIBILITY.md','docs/UPSTREAM.md','docs/Copilot-Codex-Cli-V0.0.1.md')
+    'HydraFusionCopilot.exe','install-runtime.ps1','docs/COMPATIBILITY.md','docs/UPSTREAM.md','docs/FUSION-PROBE.md','docs/HydraFusionCopilot-V0.0.1.md')
 $file = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
     $actual = @($file.Entries | ForEach-Object {$_.FullName.Replace('\','/')})
@@ -40,13 +40,13 @@ try {
         New-Item -ItemType Directory -Path $path -Force | Out-Null
         [Environment]::SetEnvironmentVariable($key,$path)
     }
-    $old['COPILOT_CODEX_NATIVE']=$env:COPILOT_CODEX_NATIVE
+    $old['HYDRA_FUSION_COPILOT_NATIVE']=$env:HYDRA_FUSION_COPILOT_NATIVE
     $old['COPILOT_CLI_AUTO_UPDATE']=$env:COPILOT_CLI_AUTO_UPDATE
     $env:COPILOT_CLI_AUTO_UPDATE='false'
     [IO.Compression.ZipFile]::ExtractToDirectory($zip,$app)
-    $exe=Join-Path $app 'copilot-codex-cli.exe'
+    $exe=Join-Path $app 'HydraFusionCopilot.exe'
     $install=Join-Path $app 'install-runtime.ps1'
-    $env:COPILOT_CODEX_NATIVE=Join-Path $app 'runtime\copilot.exe'
+    $env:HYDRA_FUSION_COPILOT_NATIVE=Join-Path $app 'runtime\copilot.exe'
     foreach ($option in @('--help','--version','status')) {
         $result=& $exe $option
         if ($LASTEXITCODE -ne 0 -or !$result) {throw "Smoke test failed: $option"}
@@ -58,7 +58,7 @@ try {
     [IO.File]::WriteAllText($dummy,'invalid test package')
     $rejected=$false
     try { & $install -Archive $dummy } catch { $rejected=$_.Exception.Message -like '*hash mismatch*' }
-    if (!$rejected -or (Test-Path -LiteralPath $env:COPILOT_CODEX_NATIVE)) {throw 'Installer accepted a bad package.'}
+    if (!$rejected -or (Test-Path -LiteralPath $env:HYDRA_FUSION_COPILOT_NATIVE)) {throw 'Installer accepted a bad package.'}
     & $install -Archive $tgz
     & $install -Archive $tgz
     & $exe doctor

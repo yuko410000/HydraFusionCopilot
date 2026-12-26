@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const ROOT: &str = "ahp-root://";
-const PROVIDER: &str = "copilot-codex";
+const PROVIDER: &str = "hydra-fusion-copilot";
 fn now() -> String {
     jiff::Timestamp::now().to_string()
 }
@@ -154,7 +154,7 @@ impl Host {
                     "name":format!("{} · 登录或重新连接",source.title()),"vendor":source.title()}));
             }
         }
-        json!([{"provider":PROVIDER,"displayName":"Copilot-Codex","description":"选择订阅后由 Copilot 执行工具。切换时保留可见问答。","models":models}])
+        json!([{"provider":PROVIDER,"displayName":"HydraFusionCopilot","description":"选择订阅后由 Copilot 执行工具。切换时保留可见问答。","models":models}])
     }
     fn notify(&self, method: &str, params: Value) {
         let _ = self.channel.send(Arc::new(

@@ -1,6 +1,6 @@
 use crate::support;
 use anyhow::Result;
-use copilot_codex_cli::{
+use hydra_fusion_copilot::{
     events,
     metrics::{Monitor, Tokens},
     router::{Branch, Router, Turn},
@@ -72,7 +72,7 @@ fn preserves_prefix_across_window_and_detects_real_changes() -> Result<()> {
 
 #[test]
 fn native_verbosity_requires_a_confirmed_subscription_capability() -> Result<()> {
-    let list = copilot_codex_cli::catalog::catalog(&json!({"models":[
+    let list = hydra_fusion_copilot::catalog::catalog(&json!({"models":[
         {"slug":"gpt-6.3-astra","visibility":"list","support_verbosity":true}
     ]}))?;
     let profile = list[0].profile("auto", "auto")?;

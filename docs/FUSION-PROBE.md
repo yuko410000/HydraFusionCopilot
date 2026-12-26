@@ -1,10 +1,39 @@
 # 原生 Fusion 与 ChatGPT 订阅验证
 
-**个人账号的 Fusion High 已完成真实双 GPT 复审与接续交付。** GitHub 为 Luna 的首答预留了 Sol 起草、Luna 审查的 Cascade。用 `/escalate` 启动后，因条件修复需要 Claude，宿主请求重新编排，GitHub 选择 Sol 携带初稿和公开审查意见完成回答。原 Cascade 未完成，新 Single 完成。模型调用全部使用本项目的 ChatGPT 订阅授权。严格档也曾由 Max 选择 Astra 单独回答。
+## VS Code 原生入口：同一份纯 GPT 方案完成交付
 
-本地分支 `experiment/fusion-probe` 使用 Copilot SDK 2.0.16、Runtime 1.0.129 和项目的 ChatGPT 订阅适配器。只有使用 `fusion-preview` 构建的 CLI 和 VS Code Agent Host 提供实验入口。默认构建保持原状。
+2026 年 12 月 26 日，使用默认构建的 `HydraFusionCopilot.exe --server --stdio`、Copilot SDK 2.0.16 和 Runtime 1.0.129，在空临时目录运行相同的 `clamp` 合成重构题。关闭工具、配置发现、自定义指令和跨会话存储。会话目录显示 9 个 GPT，按 ID、厂商和家族未发现 Claude / Anthropic，High、Max 均已开放。两次均收到 `routeSource=capi_plan` 和 `outcome=completed`，没有降级。
 
-## 只接受 GPT 的原生方案
+| 档位 | 同一份 GitHub 原生方案内实际执行的阶段 | 备用 / 追问 | 推理次数 | 输入 / 输出令牌 |
+| --- | --- | --- | ---: | ---: |
+| High · Cascade | `gpt-6.2-sol` 起草 → `gpt-6-luna` 审查并拒绝 → `gpt-6.3-astra` 修复交付 | `gpt-6.1-sol` / `gpt-6.2-sol` | 3 | 9,825 / 791 |
+| Max · Single | `gpt-6.3-astra` 直接生成 | `gpt-6-sol` / `gpt-6.3-astra` | 1 | 3,898 / 1,282 |
+
+High 的 Astra 是首份方案的条件修复角色，不是备用或宿主重排。两轮实际推理均使用 ChatGPT 订阅。核对了回答含 `clamp`、NaN 和测试内容，未执行回答中的示例。这里验证的是 VS Code 使用的 stdio 入口，不是界面自动化。其他问题可能得到不同分工；目录没有 Claude 不是使用条件，也不能据此推断地区与分工的因果关系。
+
+选择 **Copilot Fusion → High / Max** 时，GitHub 负责路由。Hydra 不设置云端候选名单、不改写角色、不自动换档，原生方案、Runtime 补充目标和实际推理都必须符合当前会话和订阅的交集。未选档的新 `fusion` 会话优先 High；普通 Auto、显式档位和恢复的会话不被改写。
+
+本地回放使用已校验的 Runtime、模拟账号、模拟路由和模拟推理，覆盖审查通过、同会话追问后拒绝并修复、拒绝越界方案、Max 单模型以及阻止普通回退：
+
+```powershell
+cargo test --locked --offline --lib native_fusion_replay -- --ignored --nocapture
+```
+
+`native_fusion_stdio_live` 另需先构建默认程序、完成 `vscode setup` 并显式授权。`C3_NATIVE_TEST=fusion-stdio-catalog` 只查目录；`fusion-stdio-live` 和 `fusion-stdio-max` 分别会提交真实 High 和 Max 合成题并消耗订阅额度。Cargo 的 `--offline` 不限制运行时联网。
+
+### Fast 请求与真实服务档位
+
+2026 年 12 月 26 日，以本应用的 ChatGPT 授权访问公开订阅目录，9 个 GPT 均声明 `service_tiers[].id=priority` 和 `additional_speed_tiers` 中的 `fast`。对 Astra、Sol 分别做一次 HTTPS 和一次 WebSocket 最小合成请求：发送 `service_tier: "priority"` 后，四次 `response.created` 都为 `auto`，`response.completed` 都为 `default`。单独对照 Astra 的 `fast` 字面值，订阅通道返回 HTTP 400；产品按锁定的 Codex 实现发送 `priority`。不能把[公开 API 的 Fast 选项](https://developers.openai.com/api/docs/guides/fast-mode)或模型目录当作本次实际加速的证据。
+
+在默认程序的 stdio 入口验证 Astra Fast → Standard：同会话保留 Low 和 872K，两个合成回答均正确，仅 Fast 轮收到实际为 Standard 的提示。另以 **HydraFusion · GPT → High → Fast** 运行上面的合成题，GitHub 原生 Cascade 由 Sol 起草、Luna 拒绝、Astra 修复，完成 3 次请求，输入 9,794、输出 1,273 个令牌。三阶段均收到 Standard 回执，已分别提示，未重复提交。
+
+`native_fusion_replay` 使用模拟服务检查速度与编排档位互不干扰、仅不支持 Fast 的审查阶段使用 Standard、两类会话断开恢复和历史连续性。`native_speed_stdio` 的 `C3_NATIVE_TEST=speed-stdio-catalog` 仅核对已配置的目录配对；`speed-stdio-live` 会发送两次真实合成题，`native_fusion_stdio_live` 的 `fusion-stdio-fast` 会提交真实路由及订阅推理，均须另行授权。
+
+## 独立 CLI / WebSocket Host 的 `fusion-preview` 实验
+
+以下为独立入口的历史实验与使用说明。接续、换档和 `/escalate` 不是上面 VS Code 原生入口的行为。
+
+### 只接受 GPT 的原生方案
 
 预览提供 **Fusion · 仅 GPT（严格）**，CLI 选择 `@fusion-gpt`。账号开放 High 即可使用，Max 可用时才允许另一档重排。原有 High、Max 入口仍保留，适合允许方案包含未执行的非 GPT 条件修复步骤的场景。三个入口都只会把推理交给当前 ChatGPT 订阅中匹配的 GPT。
 
@@ -35,7 +64,7 @@
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 4,357 | 1,009 | 123 | 0 | 11.19 秒 | 22.81 秒 | 34.05 秒 |
 
-Runtime 确认完成，最终回答 2,005 个字符。程序核对了返回文本包含函数、上下界处理、NaN 和测试，未实际执行生成的示例。上述数字记录于去重修正之前，后续用本地模拟模型验证了去重，未重跑真实请求。此处验证的是一份纯 GPT 单模型方案，尚未实测全案只含 GPT 或 Gemini 的多模型协作。
+Runtime 确认完成，最终回答 2,005 个字符。程序核对了返回文本包含函数、上下界处理、NaN 和测试，未实际执行生成的示例。上述数字记录于去重修正之前，后续用本地模拟模型验证了去重，未重跑真实请求。此处验证的是一份纯 GPT 单模型方案。
 
 ### 仓库备用型号对照
 
@@ -161,6 +190,10 @@ Luna 给出拒绝结论，Runtime 要求 Claude Opus 5.5 修复。本机拒绝 C
 
 ## 企业策略与模型范围
 
+在个人账号的 [Copilot 功能设置](https://github.com/settings/copilot/features) 里，本次检查只找到 Auto 的评估模型开关，未找到按型号关闭 Claude 或修改 Fusion 选池的控件。参见 [个人计划的模型访问说明](https://docs.github.com/en/copilot/how-tos/copilot-on-github/set-up-copilot/configure-access-to-ai-models#setup-for-individual-plans)。没有更改账号设置。
+
+使用 `--route-only --reference --tier high --scenario refactor` 可以在无本机白名单时比较账号目录、会话目录和真实云端分工。探针只输出 Claude 型号与策略状态，不输出服务端条款，缺少状态时显示 `unspecified`。两个独立空历史会话的路由正文摘要相同，GitHub 都选择 Sol 起草、Luna 审查、Claude Opus 5.5 条件修复。第二次还核对到两个目录均报告 9 个已启用的 Claude 型号。没有发送模型推理。这只是此前设置下的基线，无法推断禁用后的行为。
+
 企业所有者在 **AI controls → Copilot → Models → Configure Copilot Fusion models** 可以按模型设定可用状态。仍需满足常规模型策略、用户席位和产品候选表。见 [GitHub 企业模型设置](https://docs.github.com/en/copilot/how-tos/administer-copilot/manage-for-enterprise/manage-availability-of-default-models#configuring-models-available-for-copilot-fusion)。个人 SDK 会话的 `allowedModels` 和仓库的 `fallback` 均不能代替这项云端设置。
 
 [Fusion 档位表](https://docs.github.com/en/copilot/concepts/models/copilot-fusion#copilot-fusion-effort-level-availability-by-copilot-plan)将 High、Max 都列为 Copilot Business 和 Copilot Enterprise 可用。管理员策略可以继续缩小范围。如果只需要管模型，GitHub 有[企业账户单独使用 Copilot Business](https://docs.github.com/en/copilot/concepts/enterprise/about-enterprise-accounts-for-copilot-business)的方案。单开 [GitHub Enterprise Cloud 试用](https://docs.github.com/en/enterprise-cloud%40latest/admin/overview/setting-up-a-trial-of-github-enterprise-cloud#features-not-included-in-the-trial)不包含 Copilot。给持有个人付费 Copilot 套餐的账号分配企业席位会取消其个人套餐，详见[席位分配说明](https://docs.github.com/en/copilot/reference/copilot-billing/seat-assignment)。
@@ -210,7 +243,7 @@ cargo build --locked --offline --example fusion_probe
 按 [README](../README.md) 配好项目和应用自身的 ChatGPT 授权。以下命令只构建本地版本。
 
 ```powershell
-cargo build --locked --offline --features fusion-preview --bin copilot-codex-cli --example preview
+cargo build --locked --offline --features fusion-preview --bin HydraFusionCopilot --example preview
 ```
 
 如需新开隔离的 VS Code 试用窗口，可在已配置本应用登录的 PowerShell 中运行以下命令。请将第一行换成本机的 `Code.exe` 路径。每次使用新目录，单独保存 VS Code 设置和工作文件。窗口启动时只查询目录，不发起推理。
@@ -248,7 +281,7 @@ cargo run --locked --features fusion-probe --example fusion_probe -- --stages re
 cargo run --locked --features fusion-probe --example fusion_probe -- --stages review-rejected-fixture --tier high --max-calls 2
 ```
 
-在最后一条命令末尾添加 `--repair-offer astra`、`--repair-offer others` 或 `--repair-offer escalate`，可分别检查两种替代建议和 SDK 升级请求。它们都会阻止后续真实推理。
+在最后一条命令末尾添加 `--repair-offer astra`、`--repair-offer others`、`--repair-offer escalate` 或 `--repair-offer review`，可分别检查两种替代建议、SDK 升级请求和要求独立复核的自然语言请求。它们都会阻止后续真实推理。最后一组实测仍是 Single，GitHub 同时预留了可以升级的 Cascade。
 
 已配置登录时，可通过以下命令验证压缩、追问和改档。会发送固定问题给 GitHub 路由，模拟推理不读取真实项目。
 

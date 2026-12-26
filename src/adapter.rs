@@ -450,7 +450,7 @@ impl Active {
     }
 }
 
-fn native(url: &Url) -> bool {
+pub(crate) fn native(url: &Url) -> bool {
     url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
@@ -526,9 +526,13 @@ impl CopilotRequestHandler for Adapter {
                 && ctx.parent_agent_id.is_none()
                 && ctx.interaction_type.as_deref() != Some("conversation-compaction")
                 && let Ok(data) = serde_json::from_slice::<Value>(&r.body)
-                && let Some(response) = f.unavailable(&data)
             {
-                return Ok(response);
+                if f.hold_single(&data, &r.cancel, &active.stop).await {
+                    return Ok(denied());
+                }
+                if let Some(response) = f.unavailable(&data) {
+                    return Ok(response);
+                }
             }
         }
         if r.method != "POST" || !matches!(url.path(), "/responses" | "/v1/responses") {

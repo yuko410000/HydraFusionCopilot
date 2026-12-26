@@ -89,7 +89,7 @@ pub fn inspect(request: &CopilotHttpRequest, parsed: Option<&Value>, sample: &st
         {
             println!(
                 "sample body digest={}",
-                copilot_codex_cli::wire::digest(body)
+                hydra_fusion_copilot::wire::digest(body)
             );
         }
         shape(v, "body", "", 0, &mut 64);

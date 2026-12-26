@@ -11,7 +11,6 @@ pub mod catalog;
 pub mod chat;
 pub mod engine;
 pub mod events;
-#[cfg(feature = "fusion-preview")]
 mod fusion;
 pub mod history;
 pub mod host;
@@ -28,10 +27,13 @@ pub mod router;
 pub mod runtime;
 pub mod storage;
 pub mod upstream;
+pub mod vscode;
 pub mod wire;
 
+const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+
 #[cfg(test)]
-extern crate self as copilot_codex_cli;
+extern crate self as hydra_fusion_copilot;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod support;

@@ -2,11 +2,11 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
-use copilot_codex_cli::{
+use futures::stream;
+use hydra_fusion_copilot::{
     catalog::{Model, catalog},
     router::{Inference, StreamBody},
 };
-use futures::stream;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -212,7 +212,7 @@ impl Inference for Fake {
             .map(Bytes::copy_from_slice)
             .map(Ok)
             .collect::<Vec<_>>();
-        Ok(copilot_codex_cli::plan::frames(Box::pin(stream::iter(
+        Ok(hydra_fusion_copilot::plan::frames(Box::pin(stream::iter(
             chunks,
         ))))
     }

@@ -420,6 +420,7 @@ async fn native_catalog(client: &Client) -> Result<Catalog> {
             efforts: m.supported_reasoning_efforts.unwrap_or_default(),
             supports_summary: false,
             supports_verbosity: false,
+            supports_fast: false,
             tools: true,
             vision,
         });

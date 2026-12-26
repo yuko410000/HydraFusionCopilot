@@ -1,34 +1,52 @@
-//! Experimental native Fusion in the ChatGPT catalog. GitHub selects and
+//! Native Fusion in the ChatGPT catalog. GitHub selects and
 //! validates the plan. Only Runtime events can admit a matching GPT request.
 //! No router response edits, rating callbacks, or inference fallback.
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+#[cfg(feature = "fusion-preview")]
 use crate::{
     catalog::{Model, Profile},
     events::{Event, Events},
     history::History,
     wire::digest,
 };
-use anyhow::{Context, Result, ensure};
+#[cfg(feature = "fusion-preview")]
 use copilot_sdk::FusionTier;
-use serde_json::Value;
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+#[cfg(feature = "fusion-preview")]
+use std::time::Duration;
+#[cfg(feature = "fusion-preview")]
 use tokio::sync::watch;
+mod native;
+pub(crate) use native::NativeFusion;
+mod plan;
+#[cfg(feature = "fusion-preview")]
 mod review;
+#[cfg(feature = "fusion-preview")]
+mod reviewed;
+#[cfg(feature = "fusion-preview")]
 mod strict;
-#[cfg(test)]
+#[cfg(all(test, feature = "fusion-preview"))]
 mod tests;
+#[cfg(feature = "fusion-preview")]
 mod upgrade;
+#[cfg(feature = "fusion-preview")]
 pub(crate) use upgrade::ReviewOffer;
 
+#[cfg(feature = "fusion-preview")]
 const HIGH: &str = "@fusion-high";
+#[cfg(feature = "fusion-preview")]
+const REVIEWED: &str = "@fusion-reviewed";
+#[cfg(feature = "fusion-preview")]
 const GPT: &str = "@fusion-gpt";
+#[cfg(feature = "fusion-preview")]
 const MAX: &str = "@fusion-max";
 
+#[cfg(feature = "fusion-preview")]
 pub(crate) fn tier(id: &str) -> Option<FusionTier> {
     match id {
-        HIGH | GPT => Some(FusionTier::High),
+        HIGH | GPT | REVIEWED => Some(FusionTier::High),
         MAX => Some(FusionTier::Max),
         _ => None,
     }
@@ -36,6 +54,7 @@ pub(crate) fn tier(id: &str) -> Option<FusionTier> {
 
 /// Only offer tiers enabled by this signed-in Runtime. Keep the default GPT
 /// selection first and use a conservative context across eligible models.
+#[cfg(feature = "fusion-preview")]
 pub(crate) fn advertise(models: &mut Vec<Model>, auto: &Value) {
     let mut supported = models.iter().filter(|m| eligible(m));
     let Some(base) = supported.next() else { return };
@@ -68,6 +87,22 @@ pub(crate) fn advertise(models: &mut Vec<Model>, auto: &Value) {
             ..aggregate.clone()
         });
     }
+    if models.iter().any(|m| m.slug == HIGH)
+        && !models.iter().any(|m| m.slug == REVIEWED)
+        && models
+            .iter()
+            .any(|m| eligible(m) && m.slug != aggregate.slug)
+    {
+        models.push(Model {
+            slug: REVIEWED.to_owned(),
+            name: "Fusion High · 多模型复核（实验）".to_owned(),
+            vision: false,
+            efforts: Vec::new(),
+            supports_summary: false,
+            supports_verbosity: false,
+            ..aggregate.clone()
+        });
+    }
     // Enterprise policies can remove Max while keeping High. Strict
     // admission still makes sense with just one authorized tier.
     if models.iter().any(|m| m.slug == HIGH) && !models.iter().any(|m| m.slug == GPT) {
@@ -85,9 +120,12 @@ pub(crate) fn advertise(models: &mut Vec<Model>, auto: &Value) {
 
 /// Admit only the current question, prior user questions and receipts for
 /// our own recovery notices from the same SDK session.
+#[cfg(feature = "fusion-preview")]
 pub(crate) struct SessionRoute {
     mode: &'static str,
     strict: bool,
+    require_review: bool,
+    inline: std::sync::OnceLock<reviewed::Inline>,
     pub(crate) manual_compaction: bool,
     pub(super) provisional: Option<String>,
     prompt: String,
@@ -105,6 +143,7 @@ pub(crate) struct SessionRoute {
 /// request. Runtime must supply it again in the successor model's own input.
 /// A failure before any subscription request needs only the visible
 /// question. Keep repair notices separate so missing drafts are fatal.
+#[cfg(feature = "fusion-preview")]
 pub(crate) struct Recovery {
     pub notice: String,
     prior: Vec<String>,
@@ -115,10 +154,12 @@ pub(crate) struct Recovery {
     upgrade: Option<Value>,
     alternate: Option<RejectedPlan>,
 }
+#[cfg(feature = "fusion-preview")]
 struct RejectedPlan {
     turn: String,
     from_max: bool,
 }
+#[cfg(feature = "fusion-preview")]
 impl Recovery {
     fn has_handoff(&self, input: &Value) -> bool {
         includes(input, &self.original)
@@ -179,16 +220,23 @@ struct Progress {
     final_model: Option<String>,
     stopped: Option<String>,
     unavailable: Option<String>,
+    #[cfg(feature = "fusion-preview")]
     draft: Option<String>,
+    #[cfg(feature = "fusion-preview")]
     review: Option<review::Review>,
     repair_ack: bool,
     turn_id: Option<String>,
     primary_ack: bool,
     zero_failure: bool,
+    #[cfg(feature = "fusion-preview")]
     other_denied: Option<String>,
     escalation: Option<Value>,
+    #[cfg(feature = "fusion-preview")]
     rpc_confirmed: bool,
+    #[cfg(feature = "fusion-preview")]
     policy_denial: Option<String>,
+    #[cfg(feature = "fusion-preview")]
+    held: bool,
 }
 
 /// Only expose catalog IDs or a short, validated model name in status text.
@@ -198,6 +246,7 @@ fn valid_id(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
 }
+#[cfg(feature = "fusion-preview")]
 fn eligible(model: &Model) -> bool {
     model.tools && model.slug.starts_with("gpt-") && valid_id(&model.slug)
 }
@@ -217,12 +266,14 @@ fn phase_title(role: &str) -> &'static str {
     }
 }
 
+#[cfg(feature = "fusion-preview")]
 pub(crate) struct Phase {
     pub profile: Profile,
     pub review: bool,
     pub label: String,
 }
 
+#[cfg(feature = "fusion-preview")]
 impl SessionRoute {
     pub fn new(
         p: &Profile,
@@ -240,7 +291,7 @@ impl SessionRoute {
             {
                 "hydrafusion-max"
             }
-            HIGH | GPT => "hydrafusion",
+            HIGH | GPT | REVIEWED => "hydrafusion",
             MAX => "hydrafusion-max",
             _ => anyhow::bail!("Fusion 档位无效"),
         };
@@ -268,6 +319,8 @@ impl SessionRoute {
         Ok(Self {
             mode,
             strict: p.selected.model == GPT,
+            require_review: p.selected.model == REVIEWED,
+            inline: Default::default(),
             manual_compaction: visible.trim() == "/compact",
             provisional: (p.selected.model == GPT
                 && has_max
@@ -388,10 +441,11 @@ impl SessionRoute {
                 return;
             }
             if kind == "session.fusion_resolved"
-                && self
+                && (self
                     .resume
                     .as_ref()
                     .is_some_and(|r| r.prior.iter().any(|id| v["fusionId"] == *id))
+                    || self.inline.get().is_some_and(|i| v["fusionId"] == i.id))
             {
                 s.stopped = Some("Fusion 重排沿用了失败的方案，已停止".into());
                 return;
@@ -417,7 +471,12 @@ impl SessionRoute {
                 s.stopped = Some(e.to_string());
                 return;
             }
-            match s.observe(kind, v) {
+            match s.observe(kind, v).and_then(|line| {
+                if self.require_review && kind == "session.fusion_resolved" {
+                    self.validate_workflow(s)?;
+                }
+                Ok(line)
+            }) {
                 Ok(Some(line)) => self.activity(line),
                 Ok(None) => (),
                 Err(e) => s.stopped = Some(e.to_string()),
@@ -439,6 +498,9 @@ impl SessionRoute {
         if let Some(id) = &s.unavailable {
             anyhow::bail!("Fusion 请求的 {id} 无法通过当前订阅执行，已停止")
         }
+        if self.require_review {
+            self.verify_reviewed(&s)?;
+        }
         ensure!(
             s.final_model.is_some() && s.seen.len() == requests && requests > 0,
             "Fusion 未确认整轮成功，未将中间结果当作最终回答"
@@ -447,13 +509,19 @@ impl SessionRoute {
     }
     /// Provided only after a native completion event identified the author.
     pub fn successor(&self) -> Option<(Option<String>, String)> {
-        if !self.strict {
+        if !self.strict && !self.require_review {
             self.resume.as_ref()?;
         }
         let state = self.state.borrow();
         let model = state.final_model.as_deref()?;
         let pattern = &state.pattern;
-        let action = if self.strict {
+        let action = if self.require_review {
+            if state.accepted == Some(false) {
+                "原生多模型审查与指定修复已完成"
+            } else {
+                "已完成原生多模型复核"
+            }
+        } else if self.strict {
             if self.mode == "hydrafusion-max" {
                 "仅 GPT · Max 已完成任务"
             } else {
@@ -461,11 +529,16 @@ impl SessionRoute {
             }
         } else if self.is_upgrade() {
             "已按预设升级并完成任务"
+        } else if pattern == "single" && self.resume.as_ref().is_some_and(|r| r.draft.is_some()) {
+            "已重新编排并完成单模型修订，修订稿未经再次复核"
         } else {
             "已重新编排并完成任务"
         };
         Some((
-            (!self.is_upgrade() && !self.strict).then(|| self.prompt.clone()),
+            self.resume
+                .as_ref()
+                .filter(|r| r.upgrade.is_none() && !self.strict)
+                .map(|_| self.prompt.clone()),
             format!("*GitHub Fusion {action} · {pattern} · ChatGPT 订阅 `{model}`*\n\n"),
         ))
     }
@@ -519,6 +592,11 @@ impl SessionRoute {
         ))
     }
     pub fn recovery(&self, original: &str) -> Option<Recovery> {
+        // Independent review must finish the selected native workflow.
+        // Never substitute a second draft/judge round for a missing repair.
+        if self.require_review {
+            return None;
+        }
         let s = self.state.borrow();
         #[cfg(test)]
         if let Some(limit) = Self::review_canary()
@@ -650,13 +728,18 @@ impl SessionRoute {
             "{invocation}/{}",
             digest(serde_json::to_vec(&raw["input"])?)
         );
-        if let Some(r) = &self.resume
-            && self.state.borrow().seen.is_empty()
-        {
-            ensure!(
-                r.has_handoff(&raw["input"]),
-                "重排后的请求未带齐原题或接续内容，未向订阅发送"
-            );
+        if self.state.borrow().seen.is_empty() {
+            if let Some(r) = &self.resume {
+                ensure!(
+                    r.has_handoff(&raw["input"]),
+                    "重排后的请求未带齐原题或接续内容，未向订阅发送"
+                );
+            } else if let Some(held) = self.inline.get() {
+                ensure!(
+                    includes(&raw["input"], &held.task),
+                    "升级后未收到原题，未向订阅发送"
+                );
+            }
         }
         // The SDK delivers events and HTTP callbacks on independent channels.
         let mut rx = self.state.subscribe();
@@ -664,7 +747,9 @@ impl SessionRoute {
             loop {
                 let mut result = Ok(None);
                 self.state.send_if_modified(|s| {
-                    if !self.is_upgrade() || s.rpc_confirmed || s.stopped.is_some() {
+                    if self.require_review && s.pattern == "single" {
+                        result = Err(anyhow::anyhow!("多模型复核不允许执行 Single"));
+                    } else if !self.is_upgrade() || s.rpc_confirmed || s.stopped.is_some() {
                         result = s.claim(model, &key);
                     }
                     false
@@ -692,7 +777,9 @@ impl SessionRoute {
             );
         }
         let review = matches!(role.as_str(), "judge" | "critic");
-        let route = if self.strict {
+        let route = if self.require_review {
+            "Fusion 复核"
+        } else if self.strict {
             if self.mode == "hydrafusion-max" {
                 "Fusion 仅 GPT · Max"
             } else {
@@ -877,15 +964,30 @@ impl Progress {
                     "未确认 Fusion 阶段成功"
                 );
                 if role == "judge" {
+                    #[cfg(all(test, feature = "fusion-preview"))]
+                    if SessionRoute::review_canary() == Some(2) {
+                        let score = v["content"]
+                            .as_str()
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                            .and_then(|j| j["score"].as_f64());
+                        eprintln!(
+                            "Native verdict accepted={} public score={score:?}",
+                            v["verdict"] == "accept"
+                        );
+                    }
                     self.accepted = Some(match v["verdict"].as_str() {
                         Some("accept") => true,
                         Some("reject") => {
-                            self.review = review::Review::rejected(&model, &v["content"]);
+                            #[cfg(feature = "fusion-preview")]
+                            {
+                                self.review = review::Review::rejected(&model, &v["content"]);
+                            }
                             false
                         }
                         _ => anyhow::bail!("Fusion 审查结论无效"),
                     });
                 }
+                #[cfg(feature = "fusion-preview")]
                 if role == "primary" {
                     self.draft = v["content"]
                         .as_str()
@@ -978,6 +1080,7 @@ impl Progress {
     }
 }
 
+#[cfg(feature = "fusion-preview")]
 fn includes(input: &Value, text: &str) -> bool {
     fn visit(v: &Value, text: &str, encoded: &str) -> bool {
         match v {

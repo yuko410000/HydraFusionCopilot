@@ -296,7 +296,7 @@ impl Chat {
             }
         }
         eprintln!(
-            "恢复会话  copilot-codex-cli --resume {}",
+            "恢复会话  HydraFusionCopilot --resume {}",
             self.conversation.record.id
         );
         Ok(())

@@ -1,6 +1,6 @@
 //! Trial VS Code Agents window with a disposable local key and profile.
 use anyhow::{Context, Result, ensure};
-use copilot_codex_cli::{
+use hydra_fusion_copilot::{
     auth::{self, Auth},
     engine::{Services, Source},
     host::{Host, listen},
@@ -134,7 +134,7 @@ async fn main() -> Result<()> {
     let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let name = format!(
-        "Copilot-Codex 试用 · {}",
+        "HydraFusionCopilot 试用 · {}",
         dir.file_name().unwrap_or_default().to_string_lossy()
     );
     let entries =

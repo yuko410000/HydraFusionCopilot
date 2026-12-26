@@ -13,11 +13,11 @@
 
 ## 查看更新
 
-在已解压的发布包目录运行下列命令。使用源码构建时可把路径换成 `.\target\release\copilot-codex-cli.exe`。
+在已解压的发布包目录运行下列命令。使用源码构建时可把路径换成 `.\target\release\HydraFusionCopilot.exe`。
 
 ```powershell
-.\copilot-codex-cli.exe upstream versions
-.\copilot-codex-cli.exe upstream check
+.\HydraFusionCopilot.exe upstream versions
+.\HydraFusionCopilot.exe upstream check
 ```
 
 第一条离线显示版本。第二条只读取三个官方项目的公开稳定版记录，筛掉草稿和预发布版本，列出变更摘要、发布说明链接、相关文件及建议复测范围。比较结果可能被截断。它不会下载二进制文件、更新仓库、改动本机安装或触发推理。
@@ -38,15 +38,18 @@ cargo build --locked --release
 cargo fmt --check
 cargo clippy --locked --no-deps --all-targets -- -D warnings
 cargo test --locked
-.\target\release\copilot-codex-cli.exe doctor
+.\target\release\HydraFusionCopilot.exe doctor
 ```
 
-有完整检出和本地依赖缓存时可使用 `.\scripts\bootstrap.ps1 -SourceOnly -Offline` 复核源码。Codex 补丁开放未经 Agent 事件转换的 HTTP 和 WebSocket 帧，并在消费者关闭时取消 SSE 读取。代码位置见 `patches/codex-copilot-stream.patch`。Copilot SDK 直接使用固定版本。
+有完整检出和本地依赖缓存时可使用 `.\scripts\bootstrap.ps1 -SourceOnly -Offline` 复核源码。Codex 补丁开放未经 Agent 事件转换的 HTTP 和 WebSocket 帧，并在消费者关闭时取消 SSE 读取。代码位置见 `patches/codex-copilot-stream.patch`。`patches/copilot-stream-handler.patch` 让自定义流连接也能挂载官方 SDK 的推理分发器。两个补丁均校验结果文件的 Git 哈希；请在独立源码检出中首次应用。
 
-默认测试无需推理额度。已经有 GitHub 登录且允许读取模型目录时，可以在临时 PowerShell 中运行下面的测试。模型输出由本地样本提供，文件操作发生在临时目录。
+默认测试无需推理额度。`native_copilot_runs_tools_through_the_subscription_bridge` 需要已校验的 Runtime 和已登录的 GitHub 模型目录，在临时工作目录通过 SDK 推理回调模拟工具调用、结果回传、上下文档位切换与会话恢复。升级 VS Code 后还应核对其内置 SDK 的 stdio 启动参数、握手、模型列表、会话切换和提供商同步协议。
+
+已经有 GitHub 登录且允许读取模型目录时，可以在临时 PowerShell 中运行下面的测试。模型输出由本地样本提供，文件操作发生在临时目录。
 
 ```powershell
 $env:C3_NATIVE_TEST = 'metadata-only'
+cargo test --locked --lib native_copilot_runs_tools_through_the_subscription_bridge -- --ignored
 cargo test --locked --lib -- --ignored --test-threads=1 authenticated_runtime_offline_inference native_image_history native_compaction switch_and_resume_visible_only websocket_models_permissions_reconnect_and_cancel native_execution_isolation_and_recovery read_permission_only_allows_local_files
 ```
 

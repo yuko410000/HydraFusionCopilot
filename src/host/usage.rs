@@ -27,7 +27,7 @@ impl TurnUsage {
         // A summary or a child agent consumes tokens but has a different
         // context. Keep the parent call (including its original event ID).
         if main {
-            let mut usage = json!({"model":model,"_meta":{"copilotCodex":{
+            let mut usage = json!({"model":model,"_meta":{"hydraFusionCopilot":{
                 "speed":report.speed(),"lastRequestPrefix":report.prefix,
                 "durationMs":report.total_ms,"firstTextMs":report.first_text_ms,
                 "firstSummaryMs":report.first_summary_ms,"firstToolMs":report.first_tool_ms
@@ -57,7 +57,7 @@ impl TurnUsage {
             .latest
             .clone()
             .unwrap_or_else(|| json!({"model":model}));
-        let meta = &mut usage["_meta"]["copilotCodex"];
+        let meta = &mut usage["_meta"]["hydraFusionCopilot"];
         #[cfg(feature = "fusion-preview")]
         if let Some(stage) = &report.fusion_stage {
             meta["fusionStage"] = json!(stage);

@@ -3,15 +3,15 @@
 //! No credentials or account identifiers are passed between providers.
 use anyhow::{Result, ensure};
 use clap::Parser;
-use copilot_codex_cli::{
-    auth,
-    engine::{Services, Source},
-    storage,
-};
 use copilot_sdk::{
     copilot_request_handler::forward_http,
     handler::{PermissionHandler, PermissionResult},
     *,
+};
+use hydra_fusion_copilot::{
+    auth,
+    engine::{Services, Source},
+    storage,
 };
 use serde_json::Value;
 use std::{
@@ -60,7 +60,7 @@ struct Args {
     #[arg(long, requires = "family_pool")]
     agy_catalog: bool,
     /// Only with a simulated rejection. Ask for a replacement after repair fails.
-    #[arg(long,requires="stages",value_parser=["astra","others","escalate"])]
+    #[arg(long,requires="stages",value_parser=["astra","others","escalate","review"])]
     repair_offer: Option<String>,
     /// Fixed tasks for comparing native workflow selection (routing only).
     #[arg(long,requires="route_only",value_parser=["review","refactor","race","tests","critique"],conflicts_with="control")]
@@ -114,7 +114,7 @@ struct Args {
 async fn plan_models(
     args: &Args,
     cwd: &std::path::Path,
-) -> Result<Vec<copilot_codex_cli::catalog::Model>> {
+) -> Result<Vec<hydra_fusion_copilot::catalog::Model>> {
     if !args.gpt_only && args.stages.is_none() && !args.family_pool.is_some_and(family::Pool::gpt) {
         return Ok(Vec::new());
     }
@@ -150,7 +150,58 @@ fn tag(v: &Value) -> &str {
     label(v.as_str().unwrap_or_default())
 }
 fn stamp(s: &str) -> String {
-    copilot_codex_cli::wire::digest(s)[..12].to_string()
+    hydra_fusion_copilot::wire::digest(s)[..12].to_string()
+}
+
+// Catalog visibility, an explicit policy and a cloud assignment are three
+// separate observations. Do not treat a missing policy as an enabled one.
+fn claude_policies(entries: &[Value]) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter_map(|m| {
+            let id = tag(&m["id"]);
+            if !id.starts_with("claude-")
+                || !m["customModel"].is_null()
+                || !matches!(
+                    m["provider"]["type"].as_str(),
+                    None | Some("copilot" | "capi")
+                )
+            {
+                return None;
+            }
+            let state = match m["policy"]["state"].as_str() {
+                Some("enabled") => "enabled",
+                Some("disabled") => "disabled",
+                None => "unspecified",
+                _ => "other",
+            };
+            Some(format!("{id}={state}"))
+        })
+        .collect()
+}
+
+#[test]
+fn reference_catalog_distinguishes_disabled_unreported_and_external_models() {
+    use serde_json::json;
+    let labels = claude_policies(&[
+        json!({"id":"claude-a","policy":{"state":"enabled","terms":"ignored"}}),
+        json!({"id":"claude-b","policy":{"state":"disabled"}}),
+        json!({"id":"claude-c"}),
+        json!({"id":"claude-d","policy":{"state":"private detail"}}),
+        json!({"id":"claude-e","customModel":{}}),
+        json!({"id":"claude-f","provider":{"type":"foreign"}}),
+        json!({"id":"claude-invalid name"}),
+        json!({"id":"gpt-other"}),
+    ]);
+    assert_eq!(
+        labels,
+        BTreeSet::from([
+            "claude-a=enabled".into(),
+            "claude-b=disabled".into(),
+            "claude-c=unspecified".into(),
+            "claude-d=other".into(),
+        ])
+    );
 }
 
 fn names(text: &str) -> BTreeSet<&str> {
@@ -538,11 +589,22 @@ async fn main() -> Result<()> {
         github_inference: args.one_turn,
         ..Default::default()
     });
-    let client = copilot_codex_cli::runtime::agent(None, cwd, obs.clone())
+    let client = hydra_fusion_copilot::runtime::agent(None, cwd, obs.clone())
         .await
         .map_err(|_| anyhow::anyhow!("runtime unavailable"))?;
     let run = async {
         let meta = client.rpc().models().list().await?;
+        if args.reference {
+            let models = serde_json::to_value(&meta.models)?;
+            println!(
+                "account Claude policy states={:?}",
+                claude_policies(
+                    models
+                        .as_array()
+                        .ok_or_else(|| anyhow::anyhow!("invalid catalog"))?
+                )
+            );
+        }
         if let Some(pool) = args.family_pool {
             let native = serde_json::to_value(meta.models)?;
             ids = pool.select(
@@ -677,6 +739,9 @@ async fn main() -> Result<()> {
                 ensure!(!effective.is_empty() && effective.iter().all(|m|ids.contains(m)), "dynamic policy mismatch");
             }
             let catalog = session.rpc().model().list().await?;
+            if args.reference {
+                println!("session Claude policy states={:?}",claude_policies(&catalog.list));
+            }
             if trial.family_only {
                 let effective=catalog.list.iter().filter_map(|m|m["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
                 println!("family effective models={effective:?}");
@@ -782,7 +847,11 @@ async fn main() -> Result<()> {
                             let model = tag(value);
                             let valid = model != "-" && (ids.is_empty() || ids.contains(model));
                             outside |= !valid;
-                            println!("plan {role}={model} allowed={valid}");
+                            if ids.is_empty() {
+                                println!("plan {role}={model} host_allowlist=unset");
+                            } else {
+                                println!("plan {role}={model} allowed={valid}");
+                            }
                         };
                         println!("route source={}", tag(&e.data["routeSource"]));
                         for role in [

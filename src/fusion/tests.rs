@@ -27,8 +27,12 @@ fn catalog() -> Vec<Model> {
 }
 
 fn route(h: &History, recovery: Option<Recovery>) -> SessionRoute {
+    route_for(HIGH, h, recovery)
+}
+
+fn route_for(tier: &str, h: &History, recovery: Option<Recovery>) -> SessionRoute {
     let models = catalog();
-    let profile = crate::catalog::find(&models, HIGH)
+    let profile = crate::catalog::find(&models, tier)
         .unwrap()
         .profile("auto", "auto")
         .unwrap();
@@ -72,7 +76,8 @@ fn catalog_is_opt_in_and_stays_within_shared_capabilities() {
     let models = catalog();
     let f = crate::catalog::find(&models, HIGH).unwrap();
     assert_eq!(f.slug, HIGH);
-    assert_eq!(models.len(), 6);
+    assert_eq!(models.len(), 7);
+    assert!(models.iter().any(|m| m.slug == REVIEWED));
     assert!(models.iter().any(|m| m.slug == GPT));
     assert!(models.iter().all(|m| m.slug != MAX));
     assert!(!f.vision && f.efforts.is_empty());
@@ -87,6 +92,79 @@ fn catalog_is_opt_in_and_stays_within_shared_capabilities() {
         &json!({"tiers":[{"fusionTier":"high","status":{"enabled":true}}]}),
     );
     assert_eq!(none.len(), 2);
+    let mut one = vec![models[0].clone(), models[0].clone()];
+    advertise(
+        &mut one,
+        &json!({"tiers":[{"fusionTier":"high","status":{"enabled":true}}]}),
+    );
+    assert!(!one.iter().any(|m| m.slug == REVIEWED));
+    assert!(matches!(tier(REVIEWED), Some(FusionTier::High)));
+}
+
+fn review_only_single(target: Value) -> SessionRoute {
+    let r = route_for(REVIEWED, &History::default(), None);
+    r.begin(&request(TASK)).unwrap();
+    r.acknowledge(200);
+    r.observe(
+        "session.fusion_resolved",
+        &json!({
+            "routeSource":"capi_plan","fusionId":"f0","turnId":"t0","pattern":"single",
+            "primaryModel":FIRST,"escalation":{"available":true,"target":target}
+        }),
+    );
+    r
+}
+
+#[tokio::test]
+async fn review_only_refuses_solo_and_unavailable_or_nonindependent_offers() {
+    let mut same = review_plan();
+    same["steps"][1]["modelId"] = SECOND.into();
+    let mut other = review_plan();
+    other["steps"][1]["modelId"] = THIRD.into();
+    for target in [Value::Null, offer(), same, other] {
+        let r = review_only_single(target);
+        assert!(r.finish(0).unwrap_err().to_string().contains("Single"));
+        assert!(
+            r.claim(&json!({"model":FIRST,"input":TASK}), "call")
+                .await
+                .is_err()
+        );
+        assert!(r.state.borrow().seen.is_empty());
+        assert!(r.recovery(TASK).is_none());
+        assert!(r.successor().is_none());
+    }
+    let r = review_only_single(review_plan());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(
+        r.hold_single(&json!({"model":SECOND}), &cancel, &cancel)
+            .await
+    );
+    assert!(!r.state.borrow().held);
+    assert!(r.finish(0).is_err());
+}
+
+#[tokio::test]
+async fn review_only_validates_the_judge_before_allowing_a_draft() {
+    for judge in [FIRST, THIRD] {
+        let r = route_for(REVIEWED, &History::default(), None);
+        r.begin(&request(TASK)).unwrap();
+        r.acknowledge(200);
+        r.observe(
+            "session.fusion_resolved",
+            &json!({
+                "routeSource":"capi_plan","fusionId":"old","turnId":"t0","pattern":"cascade",
+                "primaryModel":FIRST,"judgeModel":judge,"repairModel":THIRD
+            }),
+        );
+        r.observe("assistant.fusion_phase_started", &stage("primary", FIRST));
+        assert!(
+            r.claim(&json!({"model":FIRST,"input":TASK}), "primary")
+                .await
+                .is_err()
+        );
+        assert!(r.state.borrow().seen.is_empty());
+        assert!(r.finish(0).is_err());
+    }
 }
 
 #[test]
@@ -185,7 +263,31 @@ async fn rejected() -> SessionRoute {
     rejected_with(Value::Null).await
 }
 async fn rejected_with(output: Value) -> SessionRoute {
-    let r = route(&History::default(), None);
+    rejected_in(HIGH, output).await
+}
+
+#[tokio::test]
+async fn reviewed_stops_at_the_designated_repair_without_a_replan() {
+    let r = rejected_in(
+        REVIEWED,
+        json!(r#"{"score":1,"rationale":"needs a correction"}"#),
+    )
+    .await;
+    ack(&r);
+    assert!(r.state.borrow().repair_ack);
+    assert!(r.finish(2).unwrap_err().to_string().contains(THIRD));
+    assert!(r.recovery(TASK).is_none());
+    assert!(r.successor().is_none());
+    assert!(
+        r.claim(&json!({"model":FIRST,"input":TASK}), "later")
+            .await
+            .is_err()
+    );
+    assert_eq!(r.state.borrow().seen.len(), 2);
+}
+
+async fn rejected_in(tier: &str, output: Value) -> SessionRoute {
+    let r = route_for(tier, &History::default(), None);
     resolve(&r, "old", "cascade");
     for (role, model, input) in [("primary", FIRST, TASK), ("judge", SECOND, DRAFT)] {
         let mut event = stage(role, model);

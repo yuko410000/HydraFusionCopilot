@@ -48,7 +48,7 @@ pub fn verify_runtime(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn child_env(home: &Path) -> BTreeMap<OsString, OsString> {
+pub(crate) fn child_env(home: &Path) -> BTreeMap<OsString, OsString> {
     let mut child: BTreeMap<_, _> = env::vars_os()
         .filter(|(k, _)| {
             let key = k.to_string_lossy().to_ascii_uppercase();

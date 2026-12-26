@@ -321,7 +321,7 @@ pub async fn run(options: Options, root: &Path, auth: Auth) -> Result<()> {
     let result = async {
         let interactive = options.prompt.is_none();
         if interactive {
-            eprintln!("\nCopilot-Codex-Cli  ·  终端会话\n  /provider 切换订阅  ·  /help 查看命令");
+            eprintln!("\nHydraFusionCopilot  ·  终端会话\n  /provider 切换订阅  ·  /help 查看命令");
         }
         let mut provider = Source::ChatGpt;
         let mut saved = None;

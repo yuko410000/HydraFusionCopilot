@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use copilot_codex_cli::runtime;
 use copilot_sdk::{
     CreateSessionOptions, PermissionRequestData, PermissionRequestKind, RequestId, SessionId,
     handler::{PermissionHandler, PermissionResult},
 };
+use hydra_fusion_copilot::runtime;
 use serde_json::json;
 use std::sync::{
     Arc,

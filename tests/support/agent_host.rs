@@ -7,11 +7,11 @@ use ahp::ahp_types::{
     state::{ChatState, RootState, SessionState},
 };
 use anyhow::{Context, Result, bail};
-use copilot_codex_cli::{
+use futures::{SinkExt, StreamExt};
+use hydra_fusion_copilot::{
     engine::Services,
     host::{Host, listen},
 };
-use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use support::{Answer, Fake, models};
@@ -104,6 +104,7 @@ pub(crate) enum FusionCase {
     High,
     Strict,
     Review,
+    Reviewed,
 }
 
 #[cfg(feature = "fusion-preview")]
@@ -114,9 +115,10 @@ pub(crate) async fn fusion_round_trip(
 ) -> Result<()> {
     let strict = case == FusionCase::Strict;
     let review = case == FusionCase::Review;
+    let reviewed = case == FusionCase::Reviewed;
     let host = Host::new(
         service,
-        copilot_codex_cli::agent::Integration {
+        hydra_fusion_copilot::agent::Integration {
             available_tools: Some(vec![]),
             ..Default::default()
         },
@@ -141,6 +143,8 @@ pub(crate) async fn fusion_round_trip(
         let agent = &init["snapshots"][0]["state"]["agents"][0];
         let selected = if strict {
             "chatgpt:@fusion-gpt"
+        } else if reviewed {
+            "chatgpt:@fusion-reviewed"
         } else {
             "chatgpt:@fusion-high"
         };
@@ -199,7 +203,7 @@ pub(crate) async fn fusion_round_trip(
                 .collect::<String>();
             let stages = seen
                 .iter()
-                .filter_map(|a| a["usage"]["_meta"]["copilotCodex"]["fusionStage"].as_str())
+                .filter_map(|a| a["usage"]["_meta"]["hydraFusionCopilot"]["fusionStage"].as_str())
                 .collect::<Vec<_>>();
             let expected: &[&str] = if review && seq < 2 {
                 &["Fusion · 生成 · gpt-6-luna"]
@@ -210,6 +214,11 @@ pub(crate) async fn fusion_round_trip(
                 ]
             } else if strict {
                 &["Fusion 仅 GPT · Max · 生成 · gpt-6.3-astra"]
+            } else if reviewed {
+                &[
+                    "Fusion 复核 · 起草 · gpt-6.2-sol",
+                    "Fusion 复核 · 审查 · gpt-6-luna",
+                ]
             } else {
                 &[
                     "Fusion · 起草 · gpt-6.2-sol",
@@ -231,11 +240,26 @@ pub(crate) async fn fusion_round_trip(
                 assert!(!text.contains("REVIEW_ONLY"));
             } else if seq == 0 {
                 assert_eq!(stages, expected);
-                assert_eq!(text.matches("sample_clamp_v2").count(), 1);
+                assert_eq!(
+                    text.matches(if reviewed {
+                        "It returns a new array of the callback results."
+                    } else {
+                        "sample_clamp_v2"
+                    })
+                    .count(),
+                    1
+                );
                 if strict {
                     assert!(text.contains("仅 GPT · Max") && text.contains("gpt-6.3-astra"));
+                } else if reviewed {
+                    assert!(
+                        text.contains("多模型复核")
+                            && text.contains("cascade")
+                            && !text.contains("ACCEPT_ONLY")
+                    );
                 } else {
                     assert!(text.contains("已重新编排并完成") && text.contains("gpt-6.2-sol"));
+                    assert!(text.contains("未经再次复核"));
                 }
                 assert!(!text.contains("sample_clamp_v1") && !text.contains("REVIEW_ONLY"));
             } else {
@@ -704,7 +728,7 @@ async fn websocket_models_permissions_reconnect_and_cancel() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the Microsoft VS Code agent CLI"]
 async fn vscode_client() -> Result<()> {
-    use copilot_codex_cli::engine::Source;
+    use hydra_fusion_copilot::engine::Source;
     let Some(cli) = std::env::var_os("C3_VSCODE_CLI") else {
         return Ok(());
     };
@@ -753,7 +777,7 @@ async fn vscode_client() -> Result<()> {
     }
     let list: Value = serde_json::from_slice(&out.stdout)?;
     anyhow::ensure!(list.to_string().contains(&r.id), "test session missing");
-    eprintln!("VS Code agent ps listed the synthetic Copilot-Codex session");
+    eprintln!("VS Code agent ps listed the synthetic HydraFusionCopilot session");
     if let Some(base) = std::env::var_os("C3_VSCODE_SMOKE") {
         let base = std::path::PathBuf::from(base).canonicalize()?;
         anyhow::ensure!(
@@ -766,8 +790,7 @@ async fn vscode_client() -> Result<()> {
         );
         let user = base.join("profile/User");
         std::fs::create_dir_all(&user)?;
-        let entries =
-            json!([{"name":"Copilot-Codex","address":addr.to_string(),"connectionToken":token}]);
+        let entries = json!([{"name":"HydraFusionCopilot","address":addr.to_string(),"connectionToken":token}]);
         let settings = json!({"chat.remoteAgentHostsEnabled":true,"chat.remoteAgentHostsAutoConnect":true,
             "chat.remoteAgentHosts":entries,"chat.workspaceRemoteAgentHosts":entries,
             "telemetry.telemetryLevel":"off","update.mode":"none","extensions.autoUpdate":false,

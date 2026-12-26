@@ -219,7 +219,7 @@ impl Conversation {
                 while fusion && first.is_err() && !cancel.is_cancelled()
                     && let Some(recovery)=self.lease.as_ref().and_then(|lease|lease.recovery(prompt))
                 {
-                    // Only confirmed local model denials can start a successor.
+                    // Only a confirmed local denial can start a successor.
                     // Keep the same native session, but bind a new SDK turn.
                     if let Some(lease)=self.lease.take(){
                         let _=lease.finish(&mut turn,&mut self.branch);
@@ -571,11 +571,8 @@ impl Conversation {
         };
         let request = async {
             #[cfg(feature = "fusion-preview")]
-            if let Some(f) = &route
-                && f.is_upgrade()
-            {
-                f.escalate(session).await?;
-                return Ok(None);
+            if let Some(f) = &route {
+                return f.dispatch(session, message, prompt).await;
             }
             session.send_and_wait(message).await
         };

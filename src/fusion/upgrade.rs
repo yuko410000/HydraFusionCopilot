@@ -66,6 +66,7 @@ impl SessionRoute {
     #[cfg(test)]
     pub(super) fn review_canary() -> Option<usize> {
         match std::env::var("C3_NATIVE_TEST").as_deref() {
+            Ok("fusion-first-pair" | "fusion-first-pair-dry") => Some(2),
             Ok("fusion-review-three" | "fusion-review-dry") => Some(3),
             Ok("fusion-review-four" | "fusion-review-repair-dry") => Some(4),
             _ => None,
@@ -75,6 +76,38 @@ impl SessionRoute {
     #[cfg(test)]
     pub(super) fn check_review_canary(&self, role: &str, model: &str, raw: &Value) -> Result<()> {
         let s = self.state.borrow();
+        if Self::review_canary() == Some(2) {
+            ensure!(
+                self.require_review
+                    && self.resume.is_none()
+                    && s.pattern == "cascade"
+                    && s.primary == "gpt-6.2-sol"
+                    && s.roles
+                        .get("judge")
+                        .is_some_and(|ids| ids.len() == 1 && ids.contains("gpt-6-luna"))
+                    && (raw["tools"].is_null()
+                        || raw["tools"].as_array().is_some_and(Vec::is_empty)),
+                "双模型验证仅允许无工具的原生 Sol 和 Luna 方案"
+            );
+            let input = &raw["input"];
+            let ok = match (s.seen.len(), role, model) {
+                (1, "primary", "gpt-6.2-sol") => self
+                    .inline
+                    .get()
+                    .is_some_and(|i| super::includes(input, &i.task)),
+                (2, "judge", "gpt-6-luna") => s
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| super::includes(input, draft)),
+                _ => false,
+            };
+            ensure!(ok, "第一组验证未核对到原题或完整初稿，未继续");
+            eprintln!(
+                "Verified {role} model={model} no tools, call={}/2",
+                s.seen.len()
+            );
+            return Ok(());
+        }
         let permitted = match (self.is_upgrade(), s.seen.len(), role, model) {
             (false, 1, "single", "gpt-6-luna") if self.resume.is_none() => {
                 s.escalation.as_ref().is_some_and(|v| {
@@ -126,14 +159,7 @@ impl SessionRoute {
         let first = model_id(&target["modelId"])?;
         // Only advertise genuine multi-model work. A conditional repair
         // alone cannot make a single-model offer an independent review.
-        if !self.supports_offer(target)
-            || !target["steps"].as_array()?.iter().any(|step| {
-                matches!(
-                    step["role"].as_str(),
-                    Some("judge" | "escalation" | "critic")
-                ) && step["modelId"] != first
-            })
-        {
+        if !self.supports_offer(target) || !Self::independent(target, first) {
             return None;
         }
         let mut prior = self
@@ -157,7 +183,25 @@ impl SessionRoute {
         })
     }
     pub fn is_upgrade(&self) -> bool {
-        self.resume.as_ref().is_some_and(|r| r.upgrade.is_some())
+        self.upgrade().is_some()
+    }
+    fn upgrade(&self) -> Option<(&str, &Value)> {
+        if let Some(held) = self.inline.get() {
+            return Some((&held.from, &held.target));
+        }
+        self.resume
+            .as_ref()
+            .and_then(|r| Some((r.from_model.as_str(), r.upgrade.as_ref()?)))
+    }
+    pub(super) fn independent(target: &Value, first: &str) -> bool {
+        target["steps"].as_array().is_some_and(|steps| {
+            steps.iter().any(|step| {
+                matches!(
+                    step["role"].as_str(),
+                    Some("judge" | "escalation" | "critic")
+                ) && step["modelId"] != first
+            })
+        })
     }
 
     pub(super) fn supports_offer(&self, offer: &Value) -> bool {
@@ -198,17 +242,13 @@ impl SessionRoute {
     }
 
     pub(super) fn check_upgrade(&self, s: &mut Progress, kind: &str, v: &Value) -> Result<()> {
-        let Some((r, target)) = self
-            .resume
-            .as_ref()
-            .and_then(|r| Some((r, r.upgrade.as_ref()?)))
-        else {
+        let Some((from, target)) = self.upgrade() else {
             ensure!(kind != "session.escalated", "Fusion 意外切换了执行方案");
             return Ok(());
         };
         if kind == "session.escalated" {
             ensure!(
-                !s.routed && v["fromModel"] == r.from_model && v["target"] == *target,
+                !s.routed && v["fromModel"] == from && v["target"] == *target,
                 "Fusion 升级事件与预设目标不一致"
             );
             s.routed = true;
@@ -240,11 +280,7 @@ impl SessionRoute {
     }
 
     pub(super) fn confirm_dispatch(&self, from: &str, target: &Value, id: Option<&str>) -> bool {
-        let matched = self
-            .resume
-            .as_ref()
-            .is_some_and(|r| r.from_model == from && r.upgrade.as_ref() == Some(target))
-            && id.is_some_and(|id| !id.is_empty());
+        let matched = self.upgrade() == Some((from, target)) && id.is_some_and(|id| !id.is_empty());
         self.state.send_modify(|s| {
             if matched {
                 s.rpc_confirmed = true;
@@ -276,6 +312,8 @@ impl SessionRoute {
             match e.event_type.as_str() {
                 "session.escalated" => started = true,
                 "session.idle" if started => break,
+                // An in-flight escalation cancels the unexecuted Single.
+                "abort" if !started && self.inline.get().is_some() => (),
                 "abort" | "session.error" => break,
                 _ => (),
             }

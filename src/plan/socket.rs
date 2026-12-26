@@ -99,7 +99,7 @@ pub(super) fn headers() -> HeaderMap {
     );
     headers.insert(
         header::USER_AGENT,
-        HeaderValue::from_static(concat!("Copilot-Codex-Cli/", env!("CARGO_PKG_VERSION"))),
+        HeaderValue::from_static(crate::USER_AGENT),
     );
     headers
 }

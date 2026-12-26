@@ -2,7 +2,8 @@
 //! answer. No routing response is rewritten and no provider gets another's headers.
 use super::{DRAFT, JUDGE, tag};
 use anyhow::{Context, Result, bail, ensure};
-use copilot_codex_cli::{
+use copilot_sdk::{CopilotHttpRequest, CopilotHttpResponse, CopilotRequestContext};
+use hydra_fusion_copilot::{
     auth,
     catalog::Model,
     complete_json,
@@ -11,7 +12,6 @@ use copilot_codex_cli::{
     router::{Inference, Router, StreamBody},
     storage,
 };
-use copilot_sdk::{CopilotHttpRequest, CopilotHttpResponse, CopilotRequestContext};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},

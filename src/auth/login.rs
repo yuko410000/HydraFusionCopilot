@@ -3,18 +3,20 @@ use crate::oauth::{
     AuthorizationCodeGrant, AuthorizationRequest, CallbackError, CallbackParameters, PkceCodes,
     build_authorization_url, generate_pkce, generate_state as random,
 };
+use crate::storage::{atomic, lock, protect};
 use anyhow::{Context, Result, bail, ensure};
-use std::{path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
 use url::Url;
+use uuid::Uuid;
 use zeroize::Zeroize;
 
 const CALLBACK_PATH: &str = "/auth/callback";
-const APP: &str = "Copilot-Codex-Cli";
+const APP: &str = env!("CARGO_PKG_NAME");
 #[derive(serde::Deserialize)]
 struct OldMapping {
     host: String,
@@ -52,6 +54,18 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
+fn valid_host_id(id: &str) -> bool {
+    if let Some(value) = id.strip_prefix("urn:uuid:") {
+        return value.len() == 36
+            && Uuid::try_parse(value).is_ok_and(|uuid| {
+                uuid.get_version_num() == 4 && uuid.get_variant() == uuid::Variant::RFC4122
+            });
+    }
+    // 保留已有注册使用的其他 SIWC 主机标识，不将它们改成 UUID。
+    id.strip_prefix("urn:ietf:params:oauth:jwk-thumbprint:")
+        .or_else(|| id.strip_prefix("did:key:"))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+}
 struct Attempt {
     redirect: String,
     state: String,
@@ -73,6 +87,7 @@ impl Attempt {
         }
     }
     fn url(&self, reg: &Registration) -> Result<Url> {
+        ensure!(valid_host_id(&reg.host), "ChatGPT 主机标识格式无效");
         let mut extra = vec![
             ("ext_agent_host_id", reg.host.as_str()),
             ("nonce", self.nonce.as_str()),
@@ -138,7 +153,10 @@ impl Attempt {
             };
             let result = self.parse(&target, existing);
             let (status, text) = match &result {
-                Ok(Some(_)) => ("200 OK", "Return to Copilot-Codex-Cli to check the result."),
+                Ok(Some(_)) => (
+                    "200 OK",
+                    "Return to HydraFusionCopilot to check the result.",
+                ),
                 Ok(None) => ("400 Bad Request", "Invalid request."),
                 Err(_) => ("400 Bad Request", "Authorization was not completed."),
             };
@@ -207,17 +225,33 @@ fn open(_: &Url) -> Result<()> {
     bail!("本版只支持 Windows 登录")
 }
 impl Auth {
-    pub async fn login(&self, reuse: bool) -> Result<()> {
-        let _guard = self.account_lock()?;
+    fn login_registration(&self, reuse: bool) -> Result<Registration> {
         let mut reg = self.read()?;
         if reuse {
             ensure!(reg.client.is_empty(), "此别名已有授权，请直接运行 login");
             reg = legacy()?;
         }
-        if reg.host.is_empty() {
-            reg.host = random();
-            self.save(&reg)?;
+        // 同一安装下的账号共享主机 ID。浏览器打开前单独持久化，失败重试
+        // 不复用旧版误存的 OAuth state，也不提前覆盖账号或令牌。
+        let path = self.dir.join("host-id.bin");
+        let _guard = lock(&path.with_extension("lock"))?;
+        if path.try_exists()? {
+            let bytes = protect(&fs::read(path)?, false)?;
+            reg.host = std::str::from_utf8(&bytes)
+                .context("ChatGPT 主机标识损坏")?
+                .to_owned();
+        } else {
+            if !valid_host_id(&reg.host) {
+                reg.host = Uuid::new_v4().urn().to_string();
+            }
+            atomic(&path, &protect(reg.host.as_bytes(), true)?)?;
         }
+        Ok(reg)
+    }
+
+    pub async fn login(&self, reuse: bool) -> Result<()> {
+        let _guard = self.account_lock()?;
+        let mut reg = self.login_registration(reuse)?;
         self.discovery().await?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let flow = Attempt::new(listener.local_addr()?.port());
@@ -259,11 +293,55 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn failed_registration_retries_with_one_uuid_per_installation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let net = crate::auth::client()?;
+        let auth = Auth::new(dir.path(), "default", net.clone())?;
+        let old = Registration {
+            host: random(),
+            ..Default::default()
+        };
+        auth.save(&old)?;
+        let first = auth.login_registration(false)?;
+        let url = Attempt::new(1234).url(&first)?;
+        let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        let id = Uuid::try_parse(&fields["ext_agent_host_id"])?;
+        assert_eq!(id.get_version_num(), 4);
+        assert_eq!(fields["ext_agent_host_id"], format!("urn:uuid:{id}"));
+        assert_eq!(auth.read()?.host, old.host);
+        let retry = Auth::new(dir.path(), "default", net.clone())?.login_registration(false)?;
+        assert_eq!(retry.host, first.host);
+        let other = Auth::new(dir.path(), "other", net)?.login_registration(false)?;
+        assert_eq!(other.host, first.host);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn returning_sign_in_keeps_the_issued_client_and_host() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let auth = Auth::new(dir.path(), "default", crate::auth::client()?)?;
+        let reg = Registration {
+            host: Uuid::new_v4().urn().to_string(),
+            client: "oaiapp_demo".into(),
+            ..Default::default()
+        };
+        auth.save(&reg)?;
+        let url = Attempt::new(1234).url(&auth.login_registration(false)?)?;
+        let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(fields["client_id"], reg.client);
+        assert_eq!(fields["ext_agent_host_id"], reg.host);
+        assert!(!fields.contains_key("agent_name_hint"));
+        Ok(())
+    }
+
     #[test]
     fn callback_state_identity_and_pkce() -> Result<()> {
         let a = Attempt::new(1234);
         let url = a.url(&Registration {
-            host: random(),
+            host: Uuid::new_v4().urn().to_string(),
             ..Default::default()
         })?;
         let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();

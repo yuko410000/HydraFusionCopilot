@@ -1,11 +1,14 @@
 [package]
-name = "copilot-codex-cli"
+name = "HydraFusionCopilot"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-description = "Copilot agent runtime with opt-in ChatGPT plan inference"
+description = "Native VS Code Copilot runtime with GPT inference on a ChatGPT plan"
 publish = false
+
+[lib]
+name = "hydra_fusion_copilot"
 
 [features]
 # The experimental example is separate from the distributed CLI.

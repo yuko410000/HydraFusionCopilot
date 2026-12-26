@@ -10,7 +10,9 @@ use std::{
 pub fn resolve() -> Result<PathBuf> {
     let current = env::current_exe()?.canonicalize()?;
     let mut paths = Vec::new();
-    if let Some(path) = env::var_os("COPILOT_CODEX_NATIVE") {
+    let configured =
+        env::var_os("HYDRA_FUSION_COPILOT_NATIVE").or_else(|| env::var_os("COPILOT_CODEX_NATIVE"));
+    if let Some(path) = &configured {
         paths.push(PathBuf::from(path));
     } else {
         for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
@@ -39,13 +41,13 @@ pub fn resolve() -> Result<PathBuf> {
             }
         }
     }
-    if env::var_os("COPILOT_CODEX_NATIVE").is_none()
+    if configured.is_none()
         && let Ok(path) = crate::runtime::runtime_path()
     {
         crate::runtime::verify_runtime(&path)?;
         return Ok(path.canonicalize()?);
     }
-    anyhow::bail!("找不到原版 copilot.exe。可用 COPILOT_CODEX_NATIVE 指定原版的绝对路径")
+    anyhow::bail!("找不到原版 copilot.exe。可用 HYDRA_FUSION_COPILOT_NATIVE 指定原版的绝对路径")
 }
 
 pub fn run(path: &Path, args: &[OsString]) -> Result<i32> {

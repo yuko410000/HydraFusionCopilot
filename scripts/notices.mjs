@@ -52,7 +52,7 @@ function collect(dir, descend = false) {
 list('Rust standard library', 'MIT OR Apache-2.0', ['COPYRIGHT','LICENSE-APACHE','LICENSE-MIT']
   .map(n => path.join(project, 'third-party', 'rust-' + n + '.txt')));
 for (const pkg of packages.sort((a,b) => a.id.localeCompare(b.id, 'en'))) {
-  if (pkg.name === 'copilot-codex-cli') continue;
+  if (pkg.name === 'HydraFusionCopilot') continue;
   const root = path.dirname(pkg.manifest_path);
   const codex = pkg.name.startsWith('codex-') && !pkg.source;
   const files = pkg.name === 'copilot-sdk' ? [path.join(project, 'upstream/copilot-sdk/LICENSE')]
@@ -67,7 +67,7 @@ for (const pkg of packages.sort((a,b) => a.id.localeCompare(b.id, 'en'))) {
   list(pkg.name + ' ' + version, license, files);
 }
 const sections = [
-  'Copilot-Codex-Cli | Third-party notices',
+  'HydraFusionCopilot | Third-party notices',
   'Includes build and test dependencies. Each line identifies the relevant license texts by number.',
   'The GitHub Copilot runtime is downloaded separately under its publisher’s terms.',
   ...index.sort(), '',

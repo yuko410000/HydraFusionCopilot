@@ -44,7 +44,7 @@ impl Routes {
         let n = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
         let b = data.to_string();
         let ids = names(&b);
-        let hash = copilot_codex_cli::wire::digest(bytes);
+        let hash = hydra_fusion_copilot::wire::digest(bytes);
         let same = self.first.lock().get_or_insert_with(|| hash.clone()) == &hash;
         println!(
             "route request={n} raw_body_matches_first={same} GPT ids={} other model ids={}",
@@ -133,6 +133,10 @@ fn check(root: &Value, allowed: &BTreeSet<String>) -> bool {
 fn summarize(root: &Value, allowed: &BTreeSet<String>) -> Check {
     let mut stats = Check::default();
     slots(root, false, allowed, &mut stats);
+    if allowed.is_empty() {
+        println!("route models={} host_allowlist=unset", stats.total);
+        return stats;
+    }
     println!(
         "route models={} outside={} including optional escalations, Claude repair inside escalation target={}",
         stats.total, stats.outside, stats.optional_claude_repair
@@ -158,10 +162,15 @@ fn slots(node: &Value, escalation: bool, allowed: &BTreeSet<String>, stats: &mut
                     stats.total += 1;
                     stats.optional_claude_repair |=
                         nested && node["role"] == "repair" && word.starts_with("claude-");
-                    let valid = permitted(word, allowed);
-                    stats.outside += usize::from(!valid);
+                    let membership = if allowed.is_empty() {
+                        "host_allowlist=unset".to_owned()
+                    } else {
+                        let valid = permitted(word, allowed);
+                        stats.outside += usize::from(!valid);
+                        format!("allowed={valid}")
+                    };
                     println!(
-                        "route candidate role={} field={} model={} escalation={nested} allowed={valid}",
+                        "route candidate role={} field={} model={} escalation={nested} {membership}",
                         tag(&node["role"]),
                         label(field),
                         label(word)
@@ -217,6 +226,14 @@ mod tests {
     use serde_json::json;
     fn allowed() -> BTreeSet<String> {
         BTreeSet::from(["gpt-fake".into()])
+    }
+    #[test]
+    fn unset_allowlist_is_a_reference_not_a_denial_or_admission() {
+        let plan = json!({"steps":[{"role":"repair","model_id":"claude-sample"}]});
+        let reference = BTreeSet::new();
+        let summary = summarize(&plan, &reference);
+        assert_eq!((summary.total, summary.outside), (1, 0));
+        assert!(!summary.acceptable(&reference));
     }
     #[test]
     fn gemini_can_match_an_observed_plan_but_never_a_gpt_only_plan() {

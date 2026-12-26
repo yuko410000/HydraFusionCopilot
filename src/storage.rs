@@ -51,7 +51,7 @@ pub fn home() -> Result<PathBuf> {
         .or_else(|| std::env::var_os("HOME"))
         .context("找不到用户目录")?;
     ensure!(Path::new(&root).is_absolute(), "用户目录需要使用绝对路径");
-    Ok(PathBuf::from(root).join("Copilot-Codex-Cli"))
+    Ok(PathBuf::from(root).join(env!("CARGO_PKG_NAME")))
 }
 #[cfg(windows)]
 pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> Result<zeroize::Zeroizing<Vec<u8>>> {

@@ -18,30 +18,34 @@ function Confirm-UpstreamSource([string]$Name,[string]$Origin,[string]$Tag,[stri
     $status = @(& git -C $path status --porcelain --untracked-files=all)
     if ($LASTEXITCODE -ne 0) { throw "Cannot verify $Name." }
     if ($Name -eq 'codex') {
-        # The only upstream edits expose the Responses stream before projection
-        # into Codex agent events and propagate cancellation to the SSE reader.
         $patch = Join-Path $root 'patches\codex-copilot-stream.patch'
-        if ($status.Count -eq 0) {
-            & git -C $path apply --check $patch
-            if ($LASTEXITCODE -ne 0) { throw 'Codex release does not match the stream patch.' }
-            & git -C $path apply $patch
-            if ($LASTEXITCODE -ne 0) { throw 'Could not apply the stream patch.' }
-            $status = @(& git -C $path status --porcelain --untracked-files=all)
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify patched Codex checkout.' }
-        }
         $expected = @{
             'codex-rs/codex-api/src/endpoint/responses.rs' = 'c0d942603ccf05940725a2817a3e69e5afa6af67'
             'codex-rs/codex-api/src/endpoint/responses_websocket.rs' = '595f7cd0b91877f76b7a156108827ddcdf85dfb0'
             'codex-rs/codex-client/src/sse.rs' = '8317e17c953e5c5ca02d57f6e500dd2b4bf5bc75'
         }
-        if ($status.Count -ne $expected.Count) { throw 'Unexpected Codex source changes. Nothing was overwritten.' }
-        foreach ($file in $expected.Keys) {
-            $hash = & git -C $path hash-object --path=$file -- $file
-            if ($LASTEXITCODE -ne 0 -or $status -cnotcontains " M $file" -or $hash -cne $expected[$file]) {
-                throw "Unexpected changes to $file. Nothing was overwritten."
-            }
+    } else {
+        $patch = Join-Path $root 'patches\copilot-stream-handler.patch'
+        $expected = @{ 'rust/src/lib.rs' = '8e071e7e1e3ed12dd614945c6085e192d5997745' }
+    }
+    if ($status.Count -eq 0) {
+        if ((Get-Item -LiteralPath $upstream).LinkType -or (Get-Item -LiteralPath $path).LinkType) {
+            throw "Refusing to patch a shared $Name checkout. Use a private checkout."
         }
-    } elseif ($status.Count -ne 0) { throw "$Name must be a clean checkout. No local changes were overwritten." }
+        & git -C $path apply --check $patch
+        if ($LASTEXITCODE -ne 0) { throw "$Name release does not match the patch." }
+        & git -C $path apply $patch
+        if ($LASTEXITCODE -ne 0) { throw "Could not patch $Name." }
+        $status = @(& git -C $path status --porcelain --untracked-files=all)
+        if ($LASTEXITCODE -ne 0) { throw "Cannot verify patched $Name checkout." }
+    }
+    if ($status.Count -ne $expected.Count) { throw "Unexpected $Name source changes. Nothing was overwritten." }
+    foreach ($file in $expected.Keys) {
+        $hash = & git -C $path hash-object --path=$file -- $file
+        if ($LASTEXITCODE -ne 0 -or $status -cnotcontains " M $file" -or $hash -cne $expected[$file]) {
+            throw "Unexpected changes to $file. Nothing was overwritten."
+        }
+    }
     Write-Host "Verified $Name $Tag at $head"
 }
 Confirm-UpstreamSource 'codex' 'https://github.com/openai/codex.git' 'rust-v0.180.0' 'cc8ab2ea5654c15673ca3095fee461c88429a0c3'

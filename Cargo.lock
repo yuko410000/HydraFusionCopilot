@@ -3,6 +3,48 @@
 version = 4
 
 [[package]]
+name = "HydraFusionCopilot"
+version = "0.0.1"
+dependencies = [
+ "ahp",
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "codex-api",
+ "codex-client",
+ "codex-http-client",
+ "codex-utils-rustls-provider",
+ "copilot-sdk",
+ "futures",
+ "http",
+ "jiff 0.2.46",
+ "jsonwebtoken",
+ "parking_lot",
+ "pretty_assertions",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
+ "rustyline",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tokio-util",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -821,48 +863,6 @@ dependencies = [
  "serde_json",
  "time",
  "url",
-]
-
-[[package]]
-name = "copilot-codex-cli"
-version = "0.0.1"
-dependencies = [
- "ahp",
- "anyhow",
- "async-stream",
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "clap",
- "codex-api",
- "codex-client",
- "codex-http-client",
- "codex-utils-rustls-provider",
- "copilot-sdk",
- "futures",
- "http",
- "jiff 0.2.46",
- "jsonwebtoken",
- "parking_lot",
- "pretty_assertions",
- "rand 0.9.5",
- "reqwest 0.12.28",
- "rustyline",
- "semver",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-tungstenite 0.29.0",
- "tokio-util",
- "url",
- "uuid",
- "windows-sys 0.61.2",
- "wiremock",
- "zeroize",
 ]
 
 [[package]]

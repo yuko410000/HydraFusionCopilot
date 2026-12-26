@@ -18,6 +18,7 @@ use std::{
 pub struct Status {
     alternatives: BTreeSet<String>,
     escalate: bool,
+    review: bool,
     pub blocked_repair: AtomicBool,
     active: AtomicBool,
     attempts: AtomicUsize,
@@ -48,6 +49,12 @@ impl Status {
         let Some(mode) = mode else {
             return Ok(Self::default());
         };
+        if mode == "review" {
+            return Ok(Self {
+                review: true,
+                ..Self::default()
+            });
+        }
         let alternatives = catalog
             .filter(|id| {
                 label(id) != "-"
@@ -65,6 +72,11 @@ impl Status {
         })
     }
     fn message(&self) -> String {
+        if self.review {
+            return format!(
+                "{UNAVAILABLE} Correct the rejected draft against the original requirements and resolve the review findings. Verify the correction independently for correctness, edge cases and regressions before returning the final answer. Preserve completed work."
+            );
+        }
         if self.alternatives.is_empty() {
             return UNAVAILABLE.to_owned();
         }
@@ -220,6 +232,12 @@ impl Status {
             }
             if e.event_type == "session.fusion_resolved" {
                 let v = &e.data;
+                println!(
+                    "after repair: escalation available={} target model={} pattern={}",
+                    v["escalation"]["available"] == true,
+                    super::tag(&v["escalation"]["target"]["modelId"]),
+                    super::tag(&v["escalation"]["target"]["pattern"])
+                );
                 from_route = v["routeSource"] == "capi_plan"
                     && v["fusionId"].as_str().is_some_and(|id| !id.is_empty());
                 println!(
@@ -269,6 +287,14 @@ mod tests {
     use serde_json::json;
     fn status_only(v: &Value, sample: &str) -> bool {
         status_exact(v, sample, UNAVAILABLE)
+    }
+    #[test]
+    fn review_requests_a_fresh_check_without_relaying_judge_output_or_task() {
+        let m = Status::new(Some("review"), ["gpt-no"].into_iter())
+            .unwrap()
+            .message();
+        assert!(m.starts_with(UNAVAILABLE) && m.contains("independently") && !m.contains("gpt-"));
+        assert!(!m.contains("sample_clamp") && !m.contains("reversed bounds"));
     }
     #[test]
     fn offer_is_a_fresh_question_with_only_eligible_alternatives() {

@@ -1,12 +1,36 @@
-# Copilot-Codex-Cli · V0.0.1 设计与验收
+# HydraFusionCopilot · 设计与验收
 
 ## 使用方式
 
-一个程序提供终端对话、单次任务和 VS Code Agent Host。选择模型决定当前会话使用的订阅。首次使用时由会话引导登录，日常切换无需修改启动参数、全局配置或其他会话。保留原版 `copilot` 命令，独立安装和撤回。
+一个程序提供原生 VS Code Copilot 启动入口、终端对话、单次任务和独立 WebSocket Host。保留原版 `copilot` 命令，独立安装和撤回。
 
 [中文入门](../README.md) · [兼容范围和排错](COMPATIBILITY.md) · [构建基线与更新办法](UPSTREAM.md)
 
-## 谁负责每一步
+## VS Code 原生入口
+
+`vscode setup` 使用本应用的 ChatGPT 授权读取支持工具的 GPT 目录。模型能力快照和账号绑定经 Windows DPAPI 保护。只需在用户设置中指定 `chat.agentHost.copilot.runtimePath`，VS Code 仍加载自己的 SDK。
+
+```text
+VS Code Copilot SDK ↔ HydraFusionCopilot（stdio）↔ 官方 Copilot Runtime
+                        └─ CopilotRequestHandler
+                           ├─ Fusion High / Max → GitHub 路由 → 校验原始方案及 Runtime 事件
+                           ├─ GPT → Router → Codex 客户端库 → ChatGPT
+                           └─ 非 Fusion 其他模型、目录及策略 → SDK → 原有提供商
+```
+
+启动器校验锁定的 Runtime，原样传入启动参数，在确认 `connect` 前注册 `llmInference.setProvider`。Rust SDK 处理推理回调，不另建 Agent 或会话。VS Code 仍处理权限、工具和会话事件。`models.list` 和 `session.model.list` 在原生目录中筛选订阅支持的 GPT，保留 Copilot 模型 ID、显示名、提供商和策略，不写入 BYOK 注册表。Claude、Gemini 等非 GPT 选项保持不变。
+
+VS Code 通过原生目录的 `billing.tokenPrices` 或 `billing.token_prices` 生成上下文切换菜单。保留原有价格字段，按订阅窗口设置两个档位的大小。新建和切换时按 SDK 的 `contextTier` 向 Runtime 提供窗口、输入和输出预算。恢复会话时如果宿主没有提供型号或档位，先读 `session.model.getCurrent`，再用 `session.options.update` 恢复 GPT 的预算。历史、压缩时机和工具调用仍由原生 Runtime 管理。
+
+速度使用 VS Code 的[同厂商变体配对](https://github.com/microsoft/vscode/blob/5333c1dd678257d8b3d71cbd683e0923ad2d3d0d/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerVariants.ts#L25)。`-fast` 和 `hydra-gpt-fusion` 只用于界面；桥接层在创建、切换、更新和恢复时还原真实 GPT 或原生 `auto` 与 `fusionTier`，在返回当前选择时映射回界面 ID。按账号与会话隔离的选择快照由 DPAPI 保护，不含提示词。只有原生切换获准才更新，延迟切换等待模型事件。关闭会话释放内存，重连核对实际型号，删除会话清理偏好。
+
+订阅目录的 `service_tiers` 与 `additional_speed_tiers` 决定 Fast 能力。Standard 不产生 `service_tier`，Fast 对符合条件的前台请求写入 `priority`。两个传输都从最终 `response.completed` 读取实际档位。`priority` 和 `fast` 才视为确认，`default` / `standard` 与缺少确认分别提示。提示按本轮阶段汇总为临时 `session.warning`，不改写回答或模型历史。
+
+请求回调还检查 Copilot 自行选择的 GPT，避免后台模型请求绕回 GitHub 推理。仅将校验过的 Responses 正文交给订阅传输，不复制 GitHub 的请求头、地址或凭据。请求间不复用 WebSocket 的响应 ID。未获授权、型号不可用和推理错误不触发跨提供商重试。非 Fusion 的其他模型继续使用原提供商。此入口不开放本机模型端口。
+
+原生 Fusion 每次路由前，通过同一 Runtime 的 `session.model.list` 获取未经界面裁剪的目录和档位，不修改会话策略。对 `POST /model/fusion` 的原始响应、`session.fusion_resolved` 补充的型号和实际调用分别核对。只接受 `capi_plan` 和当前会话与订阅共有的 GPT。按会话隔离方案和阶段，主模型、审查和压缩分别使用缓存键。没有匹配的阶段、审查未拒绝却要求修复、普通回退或完成事件不符时报告错误。会话空闲时清理本轮状态，不发送第二条问题。原生入口不使用独立预览的补救流程。
+
+## 独立终端与 WebSocket Host
 
 ```text
 终端 / VS Code Agents
@@ -30,7 +54,7 @@ Copilot 申请权限、执行工具、回传结果、管理历史和压缩
 
 - **会话层**使用官方 Rust SDK 的 `ClientMode::CodingAgent` 和原生会话。两个订阅分别复用自己的 Runtime 进程。工具发现、执行循环、权限请求、重建历史、上下文计算及压缩均由 Copilot 处理。
 - **订阅层**通过已登录的 SDK 检查 GitHub 目录和模型策略。ChatGPT 会话只接管受支持的模型请求，使用本应用获得的 ChatGPT 授权。没有本地 HTTP 模型代理、BYOK 配置或第二套自主执行器。
-- **宿主层**把终端或 VS Code 的选择、输入和明确的权限决策交给会话。Agent Host 只绑定本机回环地址，连接凭据每次启动重新生成。VS Code 使用原生模型菜单、权限控件、进度和响应统计。
+- **宿主层**把终端或 VS Code 的选择、输入和明确的权限决策交给会话。独立 Agent Host 只绑定本机回环地址。VS Code 使用原生模型菜单、权限控件、进度和响应统计。
 
 ## 订阅协议
 
@@ -78,4 +102,4 @@ Codex 在收到 `response.output_item.done` 时就已经取得完整条目。一
 
 ## 范围
 
-首版保持独立命令，不修改用户的 PATH 或原版文件。直接透传原版功能时适用 GitHub 的登录与计费规则。通过用户指定的 ChatGPT 模型池运行原生 Fusion 不在本版范围内。
+首版保持独立命令，不修改用户的 PATH 或原版文件。直接透传原版功能时适用 GitHub 的登录与计费规则。`--pool` 只会缩小订阅准入范围，不控制 GitHub 原生 Fusion 的选型。

@@ -1,6 +1,6 @@
 //! Check the entire plan, including fallback and optional branches, before
 //! accepting the first model call. Never rewrite GitHub's response.
-use super::{Progress, Recovery, SessionRoute, valid_id};
+use super::{Progress, Recovery, SessionRoute, plan};
 use anyhow::{Context, Result, ensure};
 use copilot_sdk::{
     CopilotHttpResponse, FusionTier,
@@ -11,7 +11,6 @@ use copilot_sdk::{
     session::Session,
     types::SessionEventWithMetadata,
 };
-use futures::StreamExt;
 use serde_json::Value;
 
 // A denied plan still appends a user message. Retract only the unexecuted
@@ -178,23 +177,11 @@ impl SessionRoute {
         mut reply: CopilotHttpResponse,
     ) -> Result<CopilotHttpResponse> {
         if self.strict && reply.status == 200 {
-            let mut data = Vec::new();
-            while let Some(chunk) = reply.body.next().await {
-                let chunk = chunk.map_err(|_| anyhow::anyhow!("Fusion 方案未完整返回"))?;
-                ensure!(
-                    data.len().saturating_add(chunk.len()) <= 512 * 1024,
-                    "Fusion 方案过大"
-                );
-                data.extend_from_slice(&chunk);
-            }
-            let v: Value = serde_json::from_slice(&data).context("无法识别 Fusion 方案")?;
+            let v = plan::read(&mut reply).await?;
             let denied = self.check_models(&v)?;
             if let Some(id) = denied {
                 self.state.send_modify(|s| self.reject_plan(s, id));
             }
-            reply.body = Box::pin(futures::stream::once(async move {
-                Ok(bytes::Bytes::from(data))
-            }));
         }
         self.acknowledge(reply.status);
         Ok(reply)
@@ -212,44 +199,8 @@ impl SessionRoute {
         s.policy_denial = Some(id);
     }
 
-    // Check both CAPI snake_case slots and Runtime camelCase slots. The
-    // latter can include an extra fallback absent from the wire response.
     pub(super) fn check_models(&self, value: &Value) -> Result<Option<String>> {
-        fn collect<'a>(v: &'a Value, models: &mut Vec<&'a str>) -> Result<()> {
-            match v {
-                Value::Object(o) => {
-                    for (k, v) in o {
-                        let key = k.to_ascii_lowercase().replace('_', "");
-                        if !v.is_null()
-                            && key != "syntheticmodel"
-                            && (key.ends_with("modelid") || key.ends_with("model"))
-                        {
-                            let id = v
-                                .as_str()
-                                .filter(|id| valid_id(id))
-                                .context("Fusion 方案的模型标识无效")?;
-                            models.push(id);
-                        } else {
-                            collect(v, models)?;
-                        }
-                    }
-                }
-                Value::Array(a) => {
-                    for v in a {
-                        collect(v, models)?;
-                    }
-                }
-                _ => (),
-            }
-            Ok(())
-        }
-        let mut ids = Vec::new();
-        collect(value, &mut ids)?;
-        ensure!(!ids.is_empty(), "Fusion 方案缺少可核对的模型");
-        Ok(ids
-            .into_iter()
-            .find(|m| !self.models.contains_key(*m))
-            .map(str::to_owned))
+        plan::outside(value, |id| self.models.contains_key(id))
     }
 
     pub(super) fn alternate_tier(&self, s: &Progress, original: &str) -> Option<Recovery> {

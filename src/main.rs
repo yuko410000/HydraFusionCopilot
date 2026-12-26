@@ -1,18 +1,17 @@
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
-use copilot_codex_cli::{
+use hydra_fusion_copilot::{
     auth::{self, Auth},
     chat::{self, Options},
     native,
     permission::display,
     plan::Plan,
-    runtime, storage, upstream,
+    runtime, storage, upstream, vscode,
 };
 use std::{env, ffi::OsString};
 
 #[derive(Parser)]
 #[command(
-    name = "copilot-codex-cli",
     version,
     about = "Copilot 执行工具，ChatGPT 套餐提供模型",
     after_help = "直接启动，在会话中用 /provider 切换订阅。需要时才提示登录。\n也可用 --provider copilot ... 原样调用原版 CLI。"
@@ -32,11 +31,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 在当前工作目录启动本机 VS Code Agent Host
+    /// 用 setup 配置原生 Copilot；不带子命令时启动独立 WebSocket Host
     Vscode {
-        /// 固定回环端口，0 表示自动选择
-        #[arg(long, default_value_t = 49821)]
-        port: u16,
+        /// 独立 WebSocket Host 监听端口，默认 49821
+        #[arg(long)]
+        port: Option<u16>,
+        #[command(subcommand)]
+        action: Option<VscodeCommand>,
     },
     /// 仅查看本地登录状态
     Status,
@@ -61,6 +62,11 @@ enum Command {
     },
 }
 #[derive(Subcommand)]
+enum VscodeCommand {
+    /// 授权 ChatGPT，让原生 Copilot 的 GPT 推理只使用此订阅
+    Setup,
+}
+#[derive(Subcommand)]
 enum UpstreamCommand {
     /// 查询三份官方发布记录，不修改安装
     Check,
@@ -74,6 +80,11 @@ fn native_arguments(args: &[OsString]) -> Option<&[OsString]> {
         [opt, value, rest @ ..] if opt == "--provider" && value == "copilot" => Some(rest),
         _ => None,
     }
+}
+fn sdk_stdio(args: &[OsString]) -> bool {
+    args.first()
+        .is_some_and(|arg| arg == "--headless" || arg == "--server")
+        && args.iter().any(|arg| arg == "--stdio")
 }
 fn main() {
     let result = run();
@@ -93,15 +104,21 @@ fn run() -> Result<i32> {
         eprintln!("GitHub Copilot · 使用原版登录和计费");
         return native::run(&path, rest);
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    if sdk_stdio(&args) {
+        let result = runtime.block_on(vscode::launch(&args));
+        // Runtime 先退出时，系统标准输入仍可能阻塞在 VS Code 持有的管道上。
+        runtime.shutdown_background();
+        return result;
+    }
     let cli = Cli::parse();
     ensure!(
         cli.provider == "chatgpt",
         "请把 --provider copilot 放在所有参数之前"
     );
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(dispatch(cli))?;
+    runtime.block_on(dispatch(cli))?;
     Ok(0)
 }
 
@@ -119,18 +136,32 @@ async fn dispatch(cli: Cli) -> Result<()> {
     let net = auth::client()?;
     let auth = Auth::new(&root, &cli.account, net.clone())?;
     match cli.command {
-        Some(Command::Vscode { port }) => {
-            let mut services = copilot_codex_cli::engine::Services::new(
+        Some(Command::Vscode {
+            port,
+            action: Some(VscodeCommand::Setup),
+        }) => {
+            ensure!(port.is_none(), "原生 Copilot 不需要端口，请去掉 --port");
+            vscode::setup(
+                &root,
+                &cli.account,
+                auth,
+                &cli.options.pool,
+                cli.options.limit,
+            )
+            .await?;
+        }
+        Some(Command::Vscode { port, action: None }) => {
+            let mut services = hydra_fusion_copilot::engine::Services::new(
                 &root,
                 &env::current_dir()?,
                 Some(auth),
                 cli.options.limit,
             );
             services.filter = cli.options.pool.clone();
-            copilot_codex_cli::host::serve(
+            hydra_fusion_copilot::host::serve(
                 std::sync::Arc::new(services),
                 cli.options.integration()?,
-                port,
+                port.unwrap_or(49821),
             )
             .await?;
         }
@@ -185,6 +216,37 @@ async fn dispatch(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_sdk_stdio_launches_bypass_the_cli() {
+        let args = [
+            "--headless",
+            "--no-auto-update",
+            "--log-level",
+            "info",
+            "--stdio",
+            "--no-auto-login",
+        ]
+        .map(OsString::from);
+        assert!(sdk_stdio(&args));
+        assert!(sdk_stdio(&["--server".into(), "--stdio".into()]));
+        assert!(!sdk_stdio(&args[..4]));
+        assert!(!sdk_stdio(&[
+            "-p".into(),
+            "--headless".into(),
+            "--stdio".into()
+        ]));
+        assert!(matches!(
+            Cli::try_parse_from(["hydra", "vscode", "setup"])
+                .unwrap()
+                .command,
+            Some(Command::Vscode {
+                port: None,
+                action: Some(VscodeCommand::Setup)
+            })
+        ));
+        assert!(Cli::try_parse_from(["hydra", "vscode", "setup", "--port", "45678"]).is_err());
+        assert!(Cli::try_parse_from(["hydra", "vscode", "--port", "45678"]).is_ok());
+    }
     #[test]
     fn passthrough_is_explicit_and_lossless() {
         let args: Vec<_> = ["--provider", "copilot", "-p", "a & b", "--model", "fusion"]

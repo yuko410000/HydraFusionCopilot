@@ -15,21 +15,21 @@ try {
     if ($target -notmatch '^x86_64-pc-windows-(gnu|msvc)$') {throw 'Windows x64 Rust toolchain required.'}
     $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$root=."
     $env:CARGO_TARGET_DIR = Join-Path $root 'target'
-    & cargo rustc --release --locked --offline --bin copilot-codex-cli -- -Cstrip=symbols
+    & cargo rustc --release --locked --offline --bin HydraFusionCopilot -- -Cstrip=symbols
     if ($LASTEXITCODE -ne 0) {throw 'Release build failed.'}
-    $binary = Join-Path $root 'target\release\copilot-codex-cli.exe'
-    $version = (& $binary --version) -replace '^copilot-codex-cli ', ''
+    $binary = Join-Path $root 'target\release\HydraFusionCopilot.exe'
+    $version = (& $binary --version) -replace '^HydraFusionCopilot ', ''
     if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {throw 'Could not identify release version.'}
-    $fileName = "Copilot-Codex-Cli-V$version-windows-x64.zip"
+    $fileName = "HydraFusionCopilot-V$version-windows-x64.zip"
     $archive = Join-Path $dist $fileName
     $content = Join-Path $stage 'content'
     New-Item -ItemType Directory -Path (Join-Path $content 'docs') -Force | Out-Null
     $files = @('README.md','LICENSE','THIRD_PARTY_NOTICES.md',
-        'docs\COMPATIBILITY.md','docs\UPSTREAM.md','docs\Copilot-Codex-Cli-V0.0.1.md')
+        'docs\COMPATIBILITY.md','docs\UPSTREAM.md','docs\FUSION-PROBE.md','docs\HydraFusionCopilot-V0.0.1.md')
     foreach ($relative in $files) {
         Copy-Item -LiteralPath (Join-Path $root $relative) -Destination (Join-Path $content $relative)
     }
-    $releaseExe = Join-Path $content 'copilot-codex-cli.exe'
+    $releaseExe = Join-Path $content 'HydraFusionCopilot.exe'
     Copy-Item -LiteralPath $binary -Destination $releaseExe
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-runtime.ps1') -Destination $content
     $metadata = Join-Path $stage 'metadata.json'

@@ -1,0 +1,52 @@
+diff --git a/rust/src/lib.rs b/rust/src/lib.rs
+index 1e228bb..8e071e7 100644
+--- a/rust/src/lib.rs
++++ b/rust/src/lib.rs
+@@ -2684,14 +2684,10 @@ impl Client {
+             elapsed_ms = start_time.elapsed().as_millis(),
+             "Client::start protocol verification complete"
+         );
+-        let request_dispatcher = request_handler.map(|handler| {
+-            let dispatcher = Arc::new(copilot_request_handler::CopilotRequestDispatcher::new(
+-                handler,
+-            ));
+-            dispatcher.set_client(WeakClientInner::downgrade(&client.inner));
+-            let _ = client.inner.llm_inference.set(dispatcher.clone());
+-            dispatcher
+-        });
++        let has_request_handler = request_handler.is_some();
++        if let Some(handler) = request_handler {
++            client.install_model_handler(handler)?;
++        }
+         client.inner.router.ensure_started(&client.inner);
+         if let Some(config) = network_config {
+             client.register_network(config).await?;
+@@ -2730,7 +2726,7 @@ impl Client {
+                 "Client::start session filesystem setup complete"
+             );
+         }
+-        if request_dispatcher.is_some() {
++        if has_request_handler {
+             let llm_inference_start = Instant::now();
+             client.rpc().llm_inference().set_provider().await?;
+             let llm_inference_elapsed = llm_inference_start.elapsed();
+@@ -2914,6 +2910,19 @@ impl Client {
+         Ok(())
+     }
+ 
++    /// Attach the standard inference dispatcher to a `from_streams` client.
++    /// The transport owner must call `llmInference.setProvider` after `connect`.
++    #[cfg(feature = "runtime")]
++    pub fn install_model_handler(&self, handler: Arc<dyn CopilotRequestHandler>) -> Result<()> {
++        let dispatcher = Arc::new(copilot_request_handler::CopilotRequestDispatcher::new(handler));
++        dispatcher.set_client(WeakClientInner::downgrade(&self.inner));
++        self.inner.llm_inference.set(dispatcher).map_err(|_| {
++            Error::with_message(ErrorKind::InvalidConfig, "Model handler already installed")
++        })?;
++        self.inner.router.ensure_started(&self.inner);
++        Ok(())
++    }
++
+     /// Register `config`'s network callbacks with the runtime, for a client created with
+     /// [`Self::from_streams`], which takes no [`ClientOptions`]; [`Self::start`] does this for
+     /// [`ClientOptions::with_network`]. Call it once, after [`Self::verify_protocol_version`] and

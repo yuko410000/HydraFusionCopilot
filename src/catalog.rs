@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Model {
     pub slug: String,
     pub name: String,
@@ -13,6 +13,8 @@ pub struct Model {
     pub efforts: Vec<String>,
     pub supports_summary: bool,
     pub supports_verbosity: bool,
+    #[serde(default)]
+    pub supports_fast: bool,
     pub vision: bool,
     pub tools: bool,
     pub inferred_window: bool,
@@ -27,6 +29,7 @@ pub struct Selection {
 pub struct Profile {
     pub selected: Selection,
     pub effort: Option<String>,
+    pub(crate) priority: bool,
     pub supports_summary: bool,
     pub supports_verbosity: bool,
     pub output: u32,
@@ -129,6 +132,18 @@ pub fn catalog(body: &Value) -> Result<Vec<Model>> {
             // Codex ModelInfo defaults this flag to true when omitted.
             supports_summary: v["supports_reasoning_summary_parameter"] != false,
             supports_verbosity: v["support_verbosity"] == true,
+            supports_fast: ["service_tiers", "additional_speed_tiers"]
+                .iter()
+                .any(|field| {
+                    v[*field].as_array().is_some_and(|tiers| {
+                        tiers.iter().any(|tier| {
+                            matches!(
+                                tier.as_str().or_else(|| tier["id"].as_str()),
+                                Some("priority" | "fast")
+                            )
+                        })
+                    })
+                }),
             vision,
             tools: v["supports_tool_calls"] != false && v["supports_function_calling"] != false,
             inferred_window: default.is_none() && max.is_none(),
@@ -175,6 +190,7 @@ impl Model {
                 effort: effort.to_owned(),
             },
             effort: self.resolve(effort)?,
+            priority: false,
             supports_summary: self.supports_summary,
             supports_verbosity: self.supports_verbosity,
             output,

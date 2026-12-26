@@ -40,7 +40,7 @@ pub fn client() -> Result<Client> {
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(180))
         .pool_idle_timeout(Duration::from_secs(100))
-        .user_agent(concat!("Copilot-Codex-Cli/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::USER_AGENT)
         .build()?)
 }
 

@@ -198,34 +198,70 @@ async fn native_fusion_live() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "real GitHub routing, local AHP and simulated model responses"]
 async fn native_fusion_host() -> Result<()> {
+    host_case(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "agent host must publish only the independently reviewed answer"]
+async fn native_fusion_reviewed_host() -> Result<()> {
+    host_case(true).await
+}
+
+async fn host_case(reviewed: bool) -> Result<()> {
     if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("fusion-fixture") {
         return Ok(());
     }
     let dir = tempfile::tempdir()?;
     let state = tempfile::tempdir()?;
     let fake = Arc::new(Fake::default());
-    fake.next([
-        Answer::Text(DRAFT),
-        Answer::Text(r#"{"score":1,"rationale":"REVIEW_ONLY"}"#),
-        Answer::Text(REPAIRED),
-        Answer::Text("REGULAR_OK"),
-    ]);
+    if reviewed {
+        fake.next([
+            Answer::Text(ANSWER),
+            Answer::Text(r#"{"score":5,"rationale":"ACCEPT_ONLY"}"#),
+        ]);
+    } else {
+        fake.next([
+            Answer::Text(DRAFT),
+            Answer::Text(r#"{"score":1,"rationale":"REVIEW_ONLY"}"#),
+            Answer::Text(REPAIRED),
+        ]);
+    }
+    fake.next([Answer::Text("REGULAR_OK")]);
+    let count = if reviewed { 3 } else { 4 };
+    let mode = if reviewed {
+        FusionCase::Reviewed
+    } else {
+        FusionCase::High
+    };
     let svc = Arc::new(Services::offline(
         state.path(),
         dir.path(),
         fixtures()?,
         fake.clone(),
-        4,
+        count,
     ));
-    crate::support::checked(&svc, fusion_round_trip(svc.clone(), TASK, FusionCase::High)).await?;
+    crate::support::checked(
+        &svc,
+        fusion_round_trip(svc.clone(), if reviewed { MAP } else { TASK }, mode),
+    )
+    .await?;
     let log = fake.log.lock();
-    ensure!(log.len() == 4 && log[3]["model"] == "gpt-6.3-astra");
-    ensure!(log[2]["input"].to_string().matches("REVIEW_ONLY").count() == 1);
-    let next = log[3]["input"].to_string();
+    ensure!(log.len() == count && log[count - 1]["model"] == "gpt-6.3-astra");
+    if reviewed {
+        ensure!(
+            log[0]["model"] == "gpt-6.2-sol"
+                && log[1]["model"] == "gpt-6-luna"
+                && log[1]["input"].to_string().contains(ANSWER)
+        );
+    } else {
+        ensure!(log[2]["input"].to_string().matches("REVIEW_ONLY").count() == 1);
+    }
+    let next = log[count - 1]["input"].to_string();
     ensure!(
-        next.contains("sample_clamp_v2")
+        next.contains(if reviewed { ANSWER } else { "sample_clamp_v2" })
             && !next.contains("sample_clamp_v1")
             && !next.contains("REVIEW_ONLY")
+            && !next.contains("ACCEPT_ONLY")
             && !next.contains("Available alternatives:")
     );
     Ok(())
@@ -234,6 +270,14 @@ async fn native_fusion_host() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "real GitHub routing, local fixture, read-only temporary file"]
 async fn native_fusion_tools() -> Result<()> {
+    check_tools(false).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "native reviewed turn with synthetic responses and a temporary file"]
+async fn native_fusion_reviewed_tools() -> Result<()> {
+    check_tools(true).await
+}
+async fn check_tools(reviewed: bool) -> Result<()> {
     if std::env::var("C3_NATIVE_TEST").as_deref() != Ok("fusion-fixture") {
         return Ok(());
     }
@@ -242,11 +286,20 @@ async fn native_fusion_tools() -> Result<()> {
     let file = dir.path().join("math.js");
     std::fs::write(&file, "// TOOL_CHECK_5912")?;
     let fake = Arc::new(Fake::default());
+    fake.next([Answer::View(file.display().to_string())]);
+    if reviewed {
+        fake.next([
+            Answer::Text(REPAIRED),
+            Answer::Text(r#"{"score":5,"rationale":"Verified."}"#),
+        ]);
+    } else {
+        fake.next([
+            Answer::Text(DRAFT),
+            Answer::Text(r#"{"score":1,"rationale":"The reversed bounds case is missing."}"#),
+            Answer::Text(REPAIRED),
+        ]);
+    }
     fake.next([
-        Answer::View(file.display().to_string()),
-        Answer::Text(DRAFT),
-        Answer::Text(r#"{"score":1,"rationale":"The reversed bounds case is missing."}"#),
-        Answer::Text(REPAIRED),
         Answer::Text("SECOND_OK"),
         Answer::Text(r#"{"score":5,"rationale":"Verified."}"#),
     ]);
@@ -255,13 +308,18 @@ async fn native_fusion_tools() -> Result<()> {
         dir.path(),
         fixtures()?,
         fake.clone(),
-        6,
+        6 - usize::from(reviewed),
     ));
     let run = async {
-        let p = svc
-            .catalog(Source::ChatGpt)
-            .await?
-            .choose(Some("@fusion-high"), None, None)?;
+        let p = svc.catalog(Source::ChatGpt).await?.choose(
+            Some(if reviewed {
+                "@fusion-reviewed"
+            } else {
+                "@fusion-high"
+            }),
+            None,
+            None,
+        )?;
         let mut permission = Terminal::new(dir.path().canonicalize()?, true);
         permission.interactive = false;
         let controls = Controls {
@@ -315,8 +373,10 @@ async fn native_fusion_tools() -> Result<()> {
             let turn = res?;
             if index == 0 {
                 ensure!(
-                    count == 1 && turn.submitted == 4 && turn.answer == REPAIRED,
-                    "expected one read before review and a successful successor"
+                    count == 1
+                        && turn.submitted == 4 - usize::from(reviewed)
+                        && turn.answer == REPAIRED,
+                    "expected one read and one final response"
                 );
                 let log = fake.log.lock();
                 ensure!(
@@ -327,17 +387,25 @@ async fn native_fusion_tools() -> Result<()> {
                     log[0]["prompt_cache_key"] == log[1]["prompt_cache_key"]
                         && log[1]["prompt_cache_key"] != log[2]["prompt_cache_key"]
                 );
-                ensure!(
-                    log[3]["input"]
-                        .to_string()
-                        .matches("The reversed bounds case is missing.")
-                        .count()
-                        == 1
-                );
+                if reviewed {
+                    ensure!(
+                        log[2]["model"] == "gpt-6-luna"
+                            && log[2]["input"].to_string().contains("sample_clamp_v2")
+                    );
+                } else {
+                    ensure!(
+                        log[3]["input"]
+                            .to_string()
+                            .matches("The reversed bounds case is missing.")
+                            .count()
+                            == 1
+                    );
+                }
                 native = c.record.history.native_session.clone();
             } else {
                 ensure!(
                     turn.answer == "SECOND_OK"
+                        && count == 0
                         && c.record.history.visible.len() == 2
                         && c.record.history.native_session == native
                         && c.record.id == id,
@@ -666,8 +734,120 @@ async fn native_fusion_review_live() -> Result<()> {
     manual_review(false, true).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "one pre-minted native pair, two simulated answers, no retries"]
+async fn native_fusion_pair_fixture() -> Result<()> {
+    first_pair(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires explicit authorization for up to two ChatGPT calls, no repair or retries"]
+async fn native_fusion_pair_live() -> Result<()> {
+    first_pair(true).await
+}
+
+async fn first_pair(live: bool) -> Result<()> {
+    let flag = if live {
+        "fusion-first-pair"
+    } else {
+        "fusion-first-pair-dry"
+    };
+    if std::env::var("C3_NATIVE_TEST").as_deref() != Ok(flag) {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let svc = Arc::new(if live {
+        let home =
+            PathBuf::from(std::env::var_os("C3_HOME").context("isolated test home required")?);
+        ensure!(home.is_absolute());
+        let auth = Auth::new(&home, "default", crate::auth::client()?)?;
+        Services::new(state.path(), dir.path(), Some(auth), 2)
+    } else {
+        let fake = Arc::new(Fake::default());
+        fake.next([
+            Answer::Text(ANSWER),
+            Answer::Text(r#"{"score":5,"rationale":"Correct."}"#),
+        ]);
+        Services::offline(state.path(), dir.path(), pool_fixture()?, fake, 2)
+    });
+    let run = async {
+        let p = svc
+            .catalog(Source::ChatGpt)
+            .await?
+            .choose(Some("@fusion-reviewed"), None, None)?;
+        let controls = Controls {
+            interactive: false,
+            permissions: Arc::new(Terminal::new(dir.path().canonicalize()?, false)),
+            input: None,
+            integration: Integration {
+                available_tools: Some(vec![]),
+                ..Default::default()
+            },
+        };
+        let mut c =
+            Conversation::open(svc.clone(), svc.new_record(Source::ChatGpt, &p)?, controls)?;
+        let (tx, mut rx) = events::channel();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(150),
+            c.send(MAP, vec![], tx, CancellationToken::new()),
+        )
+        .await;
+        c.close().await;
+        let (mut routes, mut upgrades, mut reports) = (0, 0, 0);
+        let mut shown = String::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Event::Activity(s) if s.contains("Fusion") => {
+                    routes += usize::from(s.contains("请求 GitHub Fusion 分配模型"));
+                    upgrades += usize::from(s.contains("跳过 Single"));
+                    eprintln!("{s}");
+                }
+                Event::Usage { report, .. } => {
+                    reports += 1;
+                    eprintln!("{report}");
+                }
+                Event::Text(s) => shown.push_str(&s),
+                Event::ToolInput { .. } | Event::ToolStart { .. } => {
+                    anyhow::bail!("unexpected tool")
+                }
+                _ => (),
+            }
+        }
+        let count = svc.router().context("router unavailable")?.counts();
+        eprintln!(
+            "live={live} routes={routes} upgrades={upgrades} subscription={count:?} reports={reports} visible={}",
+            c.record.history.visible.len()
+        );
+        let turn = sent??;
+        ensure!(routes == 1 && upgrades == 1 && reports == 2 && count == (2, Some(2)));
+        ensure!(
+            turn.submitted == 2
+                && turn.reports.len() == 2
+                && c.record.history.visible.len() == 1
+                && c.record.history.visible[0].prompt == MAP
+                && c.record.history.visible[0].answer == turn.answer
+                && shown.contains("多模型复核")
+                && shown.contains("cascade")
+                && shown.ends_with(&turn.answer)
+        );
+        let text = turn.answer.to_lowercase();
+        ensure!(text.contains("array") || text.contains("数组"));
+        eprintln!(
+            "Native cascade delivered, answer chars={} new={} callback={}",
+            text.chars().count(),
+            text.contains("new") || text.contains('新'),
+            text.contains("callback") || text.contains("回调")
+        );
+        Ok(())
+    };
+    crate::support::checked(&svc, run).await
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Case {
+    Reviewed,
+    ReviewedFailure,
     Escalate,
     RepairAfterEscalation,
     NoJudge,
@@ -859,6 +1039,8 @@ async fn primary_case(case: Case) -> Result<()> {
     // fixture instead has a catalog in which Luna never becomes available.
     let escalate = matches!(case, Case::Escalate | Case::RepairAfterEscalation);
     let (tier, task, answer) = match case {
+        Case::Reviewed => ("@fusion-reviewed", MAP, ANSWER),
+        Case::ReviewedFailure => ("@fusion-reviewed", TASK, REPAIRED),
         Case::Strict => ("@fusion-gpt", TASK, REPAIRED),
         Case::Max => ("@fusion-max", ILLUSTRATION, "SYNTHETIC_ART"),
         _ => ("@fusion-high", MAP, ANSWER),
@@ -901,7 +1083,14 @@ async fn primary_case(case: Case) -> Result<()> {
         };
         for (n, question) in [task, follow].into_iter().enumerate() {
             let expected = if n == 0 { answer } else { "SECOND_OK" };
-            if case == Case::RepairAfterEscalation && n == 0 {
+            if case == Case::ReviewedFailure && n == 0 {
+                fake.next([
+                    Answer::Text(DRAFT),
+                    Answer::Text(
+                        r#"{"score":1,"rationale":"Review missing reverse bounds. REVIEW_PAIR."}"#,
+                    ),
+                ]);
+            } else if case == Case::RepairAfterEscalation && n == 0 {
                 fake.next([
                     Answer::Text("It changes the input array."),
                     Answer::Text(r#"{"score":1,"rationale":"It returns a new array."}"#),
@@ -909,7 +1098,7 @@ async fn primary_case(case: Case) -> Result<()> {
                 ]);
             } else {
                 fake.next([Answer::Text(expected)]);
-                if escalate || n == 1 || case == Case::Max {
+                if escalate || n == 1 || case == Case::Max || case == Case::Reviewed {
                     fake.next([Answer::Text(r#"{"score":5,"rationale":"Accepted."}"#)]);
                 }
             }
@@ -934,6 +1123,12 @@ async fn primary_case(case: Case) -> Result<()> {
                 }
             }
             eprintln!("turn {n} routes={routes} model requests={usage}");
+            if case == Case::ReviewedFailure {
+                ensure!(sent.is_err_and(|e| e.to_string().contains("claude-opus-5.5")));
+                ensure!(usage == 2 && fake.log.lock().len() == 2 && routes == 1);
+                ensure!(shown.is_empty() && c.record.history.visible.is_empty());
+                break;
+            }
             if case == Case::Max
                 && let Err(e) = &sent
             {
@@ -991,6 +1186,14 @@ async fn primary_case(case: Case) -> Result<()> {
                     );
                 }
                 match case {
+                    Case::Reviewed => {
+                        ensure!(usage == 2 && routes == 1 && log.len() == 2);
+                        ensure!(shown.contains("多模型复核") && !shown.contains("REVIEW_PAIR"));
+                        ensure!(
+                            log[0]["model"] == "gpt-6.2-sol" && log[1]["model"] == "gpt-6-luna"
+                        );
+                        ensure!(log[1]["input"].to_string().contains(ANSWER));
+                    }
                     Case::Strict => ensure!(
                         usage == 1
                             && routes == 2
@@ -1012,17 +1215,19 @@ async fn primary_case(case: Case) -> Result<()> {
                                 .to_string()
                                 .contains("It changes the input array.")
                     ),
-                    Case::Max => break,
+                    Case::Max | Case::ReviewedFailure => break,
                 }
             } else {
                 ensure!(native == c.record.history.native_session);
-                ensure!(log[log.len() - usage]["input"].to_string().contains(
-                    if case == Case::Strict {
-                        "sample_clamp_v2"
-                    } else {
-                        answer
-                    }
-                ));
+                // Compare against the encoded string, including newlines
+                // and quotes in a multi-line answer.
+                let quoted = serde_json::to_string(answer)?;
+                ensure!(
+                    log[log.len() - usage]["input"]
+                        .to_string()
+                        .contains(&quoted[1..quoted.len() - 1]),
+                    "previous answer missing on follow-up"
+                );
             }
         }
         c.close().await;
@@ -1035,6 +1240,16 @@ async fn primary_case(case: Case) -> Result<()> {
 #[ignore = "real routing after a temporary primary denial with synthetic replies"]
 async fn native_fusion_primary() -> Result<()> {
     primary_case(Case::Escalate).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "native in-flight upgrade, signed routing with only local synthetic answers"]
+async fn native_fusion_reviewed() -> Result<()> {
+    primary_case(Case::Reviewed).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "missing native repair must not trigger a second route or a Single"]
+async fn native_fusion_reviewed_failure() -> Result<()> {
+    primary_case(Case::ReviewedFailure).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "real routing with unavailable primary and judge, synthetic replies"]
