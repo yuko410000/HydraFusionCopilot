@@ -183,7 +183,6 @@ fn peer_client(
     ))
 }
 
-#[cfg(windows)]
 impl Services {
     pub(crate) async fn use_plan_fixture(
         &self,
@@ -205,7 +204,10 @@ impl Services {
         );
         Ok(())
     }
+}
 
+#[cfg(windows)]
+impl Services {
     pub(crate) async fn add_github_fixture(&self) -> Result<tokio::task::JoinHandle<Result<()>>> {
         self.github_fixture(Arc::default(), false).await
     }

@@ -1,4 +1,5 @@
 //! Native GitHub mode never opens the ChatGPT credential store.
+use crate::runtime::PROGRAM;
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
@@ -23,25 +24,40 @@ fn resolve_from(configured: Option<OsString>, current: &Path) -> Result<PathBuf>
             if !dir.is_absolute() {
                 continue;
             }
-            paths.push(dir.join("copilot.exe"));
-            paths.push(dir.join(
-                "node_modules/@github/copilot/node_modules/@github/copilot-win32-x64/copilot.exe",
-            ));
-            paths.push(dir.join("node_modules/@github/copilot-win32-x64/copilot.exe"));
+            paths.push(dir.join(PROGRAM));
+            #[cfg(windows)]
+            {
+                paths.push(dir.join(
+                    "node_modules/@github/copilot/node_modules/@github/copilot-win32-x64/copilot.exe",
+                ));
+                paths.push(dir.join("node_modules/@github/copilot-win32-x64/copilot.exe"));
+            }
         }
     }
     for path in paths {
-        if path.is_absolute()
-            && path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        if !path.is_absolute() || !path.is_file() {
+            continue;
+        }
+        let resolved = path.canonicalize()?;
+        if resolved == current {
+            continue;
+        }
+        #[cfg(windows)]
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && resolved
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(PROGRAM))
         {
-            let path = path.canonicalize()?;
-            if path != current
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("copilot.exe"))
+            return Ok(resolved);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // npm 的 bin/copilot 通常是指向 npm-loader.js 的符号链接。
+            if path.file_name().is_some_and(|name| name == PROGRAM)
+                && resolved.metadata()?.permissions().mode() & 0o111 != 0
             {
                 return Ok(path);
             }
@@ -53,7 +69,25 @@ fn resolve_from(configured: Option<OsString>, current: &Path) -> Result<PathBuf>
         crate::runtime::verify_runtime(&path)?;
         return Ok(path.canonicalize()?);
     }
-    anyhow::bail!("找不到原版 copilot.exe。可用 HYDRA_FUSION_COPILOT_NATIVE 指定原版的绝对路径")
+    anyhow::bail!("找不到原版 {PROGRAM}。可用 HYDRA_FUSION_COPILOT_NATIVE 指定原版的绝对路径")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_npm_link_requires_executable_and_rejects_self() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir()?;
+    let loader = dir.path().join("npm-loader.js");
+    let bin = dir.path().join("copilot");
+    std::fs::write(&loader, b"#!/bin/sh\n")?;
+    symlink(&loader, &bin)?;
+    let current = env::current_exe()?;
+    let resolve = |exe: &Path| resolve_from(Some(bin.clone().into()), exe);
+    assert!(resolve(&current).is_err());
+    std::fs::set_permissions(&loader, PermissionsExt::from_mode(0o700))?;
+    assert_eq!(resolve(&current)?, bin);
+    assert!(resolve(&loader).is_err());
+    Ok(())
 }
 
 #[cfg(all(test, windows))]

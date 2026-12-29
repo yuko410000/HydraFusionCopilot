@@ -2,11 +2,12 @@
 
 [![Release V0.0.2](https://img.shields.io/badge/release-V0.0.2-2563eb)](https://github.com/yuko410000/HydraFusionCopilot/releases/tag/V0.0.2)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)](docs/COMPATIBILITY.md)
+[![Linux x64](https://img.shields.io/badge/Linux%20%2F%20WSL2-x64-1793d1)](#linux-x64-和-wsl2)
 [![License: MIT](https://img.shields.io/badge/license-MIT-15803d)](LICENSE)
 
-**在 VS Code 的 Copilot 会话中使用自己的 ChatGPT 订阅运行 GPT。** Copilot 继续管理工具、审批、会话历史和上下文压缩。也可在 Windows 终端独立使用。
+**在 VS Code 的 Copilot 会话中使用自己的 ChatGPT 订阅运行 GPT。** Copilot 继续管理工具、审批、会话历史和上下文压缩。也可在 Windows 或 Linux 终端独立使用。
 
-[下载 Windows x64](https://github.com/yuko410000/HydraFusionCopilot/releases/latest) · [本版说明](docs/RELEASE-V0.0.2.md) · [更新日志](CHANGELOG.md) · [兼容与排错](docs/COMPATIBILITY.md) · [设计与数据流](docs/HydraFusionCopilot.md)
+[下载 Windows x64](https://github.com/yuko410000/HydraFusionCopilot/releases/download/V0.0.2/HydraFusionCopilot-V0.0.2-windows-x64.zip) · [下载 Linux x64](https://github.com/yuko410000/HydraFusionCopilot/releases/download/V0.0.2/HydraFusionCopilot-V0.0.2-linux-x64.tar.gz) · [本版说明](docs/RELEASE-V0.0.2.md) · [更新日志](CHANGELOG.md) · [兼容与排错](docs/COMPATIBILITY.md) · [设计与数据流](docs/HydraFusionCopilot.md)
 
 | 使用方式 | 如何开始 |
 | --- | --- |
@@ -20,7 +21,7 @@
 
 ## 快速开始
 
-需要 Windows x64、PowerShell、可用的 GitHub Copilot 和 ChatGPT 授权。原生入口还需要 VS Code 支持实验设置 `chat.agentHost.copilot.runtimePath`。不支持时可使用独立入口。
+需要可用的 GitHub Copilot 和 ChatGPT 授权。若 Agent Host 在 Linux 上运行，请看 [Linux x64 和 WSL2](#linux-x64-和-wsl2)。以下 Windows x64 步骤需要 PowerShell。原生入口还需要 VS Code 支持实验设置 `chat.agentHost.copilot.runtimePath`。不支持时可使用独立入口。
 
 **1. 下载并校验。** 将 [Windows x64 ZIP](https://github.com/yuko410000/HydraFusionCopilot/releases/download/V0.0.2/HydraFusionCopilot-V0.0.2-windows-x64.zip) 和 [SHA256SUMS.txt](https://github.com/yuko410000/HydraFusionCopilot/releases/download/V0.0.2/SHA256SUMS.txt) 保存到同一目录。不要下载 GitHub 自动生成的源代码压缩包来安装。在下载目录打开 PowerShell：
 
@@ -53,13 +54,70 @@ $cli = (Resolve-Path .\HydraFusionCopilot.exe).Path
 1. 将输出的 `chat.agentHost.copilot.runtimePath` 合并到 VS Code **用户** `settings.json`，不要放进工作区。它应为本程序的绝对路径。
 2. 重启 VS Code，按原生要求登录 GitHub。在本机 **Agents** 窗口中选择 **Copilot**，再直接选择 GPT 型号或 **Copilot Fusion → High**。无需配置自定义模型组、API Key 或端口，不需要另开终端。普通 Auto / Standard 不保证选择 GPT。
 
+## Linux x64 和 WSL2
+
+根据 **Agent Host 所在系统**选包。仅在 WSL 打开终端不会改变 Windows 本地宿主。Linux 版面向 GNU/Linux x86-64（Ubuntu 22.04、OpenSSL 3），不使用 Windows `copilot.exe`。需要 Bash、curl、tar、coreutils。WSL2 需要启用 Windows 互操作并挂载 `/mnt/c`；普通 Linux 需要 `libsecret-tools`、已解锁的 Secret Service 和会话 D-Bus，图形登录还需 `xdg-utils`。
+
+下载 [Linux x64 tar.gz](https://github.com/yuko410000/HydraFusionCopilot/releases/download/V0.0.2/HydraFusionCopilot-V0.0.2-linux-x64.tar.gz) 和[同名 `.sha256` 文件](https://github.com/yuko410000/HydraFusionCopilot/releases/download/V0.0.2/HydraFusionCopilot-V0.0.2-linux-x64.tar.gz.sha256) 后，在下载目录执行（也可[从源码构建](#开发)）：
+
+```bash
+(
+  set -e
+  pkg=HydraFusionCopilot-V0.0.2-linux-x64.tar.gz
+  sha256sum -c "$pkg.sha256"
+  mkdir -p "$HOME/.local/opt"
+  mkdir "$HOME/.local/opt/hydra"
+  tar -xzf "$pkg" -C "$HOME/.local/opt/hydra"
+  cd "$HOME/.local/opt/hydra"
+  bash install-runtime.sh
+  ./HydraFusionCopilot doctor
+  ./HydraFusionCopilot vscode setup
+)
+```
+
+离线安装可用 `bash install-runtime.sh --archive /path/to/copilot-linux-x64-1.0.129.tgz`。在 Linux 端独立登录，不复用 Windows 的账号文件。WSL 通过 Windows 默认浏览器确认；无桌面的 Linux 需要交互终端，浏览器必须能访问回调端口。
+
+- **本地 Linux 桌面**：把第一段 `chat.agentHost.copilot.runtimePath` 合并到 VS Code 用户设置。
+- **WSL / SSH 远程 Agent Host**：在 Agents 中选中该宿主的会话，执行 **Open Host Settings**，将第二段 `runtimePath` 合并到宿主根配置，例如 `{"runtimePath":"/home/me/.local/opt/hydra/HydraFusionCopilot"}`。不要把 Windows 路径或 `~` 写进去。普通 Remote Settings 不会把本地专用设置同步到远程宿主。重新启动该宿主，核对日志里的 `[Copilot] Using configured runtime path:`。入口取决于 VS Code 版本，详见[兼容与排错](docs/COMPATIBILITY.md)。
+
 ## 在 VS Code 中选择模型
 
 **原生 Fusion**：默认构建即可使用，建议先选 High。GitHub 收到用于编排的问题和相关历史问题，原生 Runtime 决定单模型回答还是多模型起草、审查和按需修复。每次实际推理都消耗 ChatGPT 订阅额度。审查期间发送的「引导」若被 Runtime 安排为下一轮，上一轮完成后即可正常路由，不必等待会话空闲。
 
-Hydra 核对整份方案，包括备用、追问和升级目标。若 GitHub 原始方案含订阅范围外的模型，且尚未开始推理，仅允许 Runtime 为本轮明确指定的、双方目录都支持的 GPT 单模型继续。此时会提示**未执行 Fusion 审查**，不改写原方案、不换档、不重发问题。未确认可用 GPT、网络失败或方案损坏时仍会停止。[验证记录和离线回放](docs/FUSION-PROBE.md)
+Hydra 核对原始方案和 Runtime 补充的目标。原生 Fusion 允许顶层列出未使用的 Claude 备用模型，但不会调用它；主模型、审查、修复、追问和升级等仍须是双方目录都支持的 GPT。若原始方案越界且尚未开始推理，仅允许 Runtime 为本轮明确指定的合规 GPT 单模型继续。此时会提示**未执行 Fusion 审查**，不改写原方案、不换档、不重发问题。未确认可用 GPT、网络失败或方案损坏时仍会停止。[验证记录和离线回放](docs/FUSION-PROBE.md)
 
 **上下文大小**：展开原生型号右侧的菜单选择大小。比如订阅为 GPT-6.3 Astra 提供 272K 和 872K 时，长档最多使用 872K，不会按照 GitHub 目录的 1.05M 发送。窗口包含输出预留，实际输入预算较小。菜单里其他 GitHub 标记来自 Copilot 的模型目录，不代表 ChatGPT 的用量或余额。
+
+### 执行身份（可选）
+
+如需让模型知道本次调用的型号和分工，在 **Agent Host 所在系统**运行 `.\HydraFusionCopilot.exe vscode identity full`（Windows）或 `./HydraFusionCopilot vscode identity full`（Linux / WSL）。这会把当前请求的身份附在原有指令后，不要求模型在每次回答里自报身份。
+
+| `vscode identity` 子命令 | 作用 |
+| --- | --- |
+| `show` 或不带参数 | 查看当前模式和配置路径 |
+| `off` | 不添加身份（项目默认） |
+| `model` | 仅提供本次请求的 GPT 型号 |
+| `full` | 普通 GPT 仍只提供型号；原生 Fusion 还提供 OpenAI、Copilot Fusion、High / Max 和当前角色（如 `judge`、`repair`、`subagent`） |
+
+设置保存在 Hydra 数据目录的 `vscode/execution-identity.json`，例如 `{"mode":"full"}`。Windows 和 WSL 分别配置，下一次原生 GPT 推理生效。标注会增加少量输入 Token，不增加推理次数，也不修改 GitHub 编排请求、原生会话历史或非 GPT 请求。标注使用请求的实际型号，不是界面别名或备用名单，也不能证明服务端内部使用的模型版本。
+
+### Fusion 分流（可选）
+
+Windows 和 Linux / WSL 可分别设置原生 Fusion 的编排出口。默认只分流 GitHub `POST /model/fusion`，可选让 Copilot 共享模型目录也走同一出口。不改变 ChatGPT 推理、普通模型推理或 Git 操作的出口。在 **Agent Host 所在系统**运行 `.\HydraFusionCopilot.exe vscode fusion-proxy show` 或 `./HydraFusionCopilot vscode fusion-proxy show`，查看配置来源、文件位置和当前模式。
+
+把 `show` 换为下列任一命令，或直接编辑输出路径的 JSON 文件。新版程序会在下次编排或目录请求时重读配置，无需重新授权，不改变已经发出的请求。
+
+| 命令 | 等价的 JSON 配置 | 行为 |
+| --- | --- | --- |
+| `off` | `{"mode":"sdk"}` | 关闭专用分流，跟随 SDK 默认网络设置 |
+| `direct` | `{"mode":"direct"}` | 不使用应用层代理，仍受系统 VPN / TUN 和路由影响 |
+| `set socks5h://127.0.0.1:7890` | `{"mode":"proxy","url":"socks5h://127.0.0.1:7890"}` | 指定代理地址，也支持 `http://`、`https://` |
+| `mixed` | `{"mode":"mixed"}` | 从宿主的 HTTP 代理取主机和端口，改用 SOCKS5h |
+| `mixed 7890` | `{"mode":"mixed","port":7890}` | 同上，但端口必须是 7890；适合网关可能变化的 WSL |
+
+**目录与编排使用同一出口**：在 `direct`、`set` 或 `mixed` 后加 `--include-catalog`，例如 Windows 的 `set socks5h://127.0.0.1:7890 --include-catalog`、WSL 的 `mixed 7890 --include-catalog`（等价于 `{"mode":"mixed","port":7890,"include_catalog":true}`）。重新执行相同命令但不加此参数即可恢复仅编排分流。
+
+目录可能在选模型前就已缓存。切换目录出口后，重启对应的 Agent Host 刷新。该目录也用于普通 Copilot 会话，因此可选型号可能变化。配置错误或代理不可用时会报错，不自动换出口。代理规则决定实际出口，不能保证 GitHub 选择特定模型。详见[配置要求、旧版兼容与排错](docs/COMPATIBILITY.md#fusion-分流)。
 
 ### Standard / Fast
 
@@ -141,7 +199,17 @@ ChatGPT 请求会使用套餐或适用积分。参阅 [OpenAI 的套餐共享说
 
 ## 开发
 
-准备 Git、适配 Windows x64 的 Rust 1.99 或更高版本、C/C++ 工具链、CMake、Ninja、NASM。打包还需要 Node.js。建议使用较短的目录路径。
+准备 Git、对应平台的 Rust 1.99 或更高版本、C/C++ 工具链、CMake、Ninja、NASM。打包还需要 Node.js。建议使用较短的目录路径。Linux 还需 `pkg-config` 和 `libssl-dev`，推荐在 Linux 文件系统中构建：
+
+```bash
+bash scripts/bootstrap.sh
+cargo build --locked --release
+./target/release/HydraFusionCopilot doctor
+cargo test --locked
+bash scripts/package.sh
+```
+
+Windows：
 
 ```powershell
 .\scripts\bootstrap.ps1

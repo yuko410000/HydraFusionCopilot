@@ -1,3 +1,4 @@
+use super::fusion_proxy::{self, FusionProxy, Target};
 use super::models::{Catalog, is_gpt};
 use super::picker::Picker;
 use crate::{
@@ -17,7 +18,7 @@ use copilot_sdk::{
 };
 use http::{HeaderMap, HeaderValue, header};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use url::Url;
 
 pub(super) struct Handler {
@@ -25,6 +26,8 @@ pub(super) struct Handler {
     pub router: Arc<Router>,
     pub fusion: NativeFusion,
     pub picker: Arc<Picker>,
+    pub(super) fusion_proxy: Option<FusionProxy>,
+    pub(super) identity_path: Option<PathBuf>,
     #[cfg(test)]
     pub forwarder: Option<Arc<dyn CopilotRequestHandler>>,
 }
@@ -95,6 +98,8 @@ impl Handler {
             router,
             fusion: NativeFusion::default(),
             picker: Arc::default(),
+            fusion_proxy: None,
+            identity_path: None,
             #[cfg(test)]
             forwarder: None,
         }
@@ -151,6 +156,9 @@ impl Handler {
         };
         // 窗口和压缩由 Runtime 按选定的 contextTier 管理；Responses 不接受该参数。
         let mut profile = model.profile("auto", effort)?;
+        if let Some(path) = &self.identity_path {
+            super::identity::inject(path, &mut raw, &model.slug, claim.as_ref())?;
+        }
         let mut speed = if foreground {
             self.picker
                 .speed(session, &model.slug, model.supports_fast, role)?
@@ -274,9 +282,29 @@ impl CopilotRequestHandler for Handler {
                     request,
                     &self.models.0,
                     selected.as_ref().and_then(|c| c.tier()),
-                    async |r| self.forward(r, ctx).await,
+                    async |r| {
+                        if let Some(proxy) = &self.fusion_proxy
+                            && let Some(client) = proxy.client(Target::Route)?
+                        {
+                            return fusion_proxy::send(&client, r).await;
+                        }
+                        self.forward(r, ctx)
+                            .await
+                            .map_err(|_| upstream_error(502, "无法连接 GitHub Fusion 路由"))
+                    },
                 )
                 .await
+        } else if request.method == "GET"
+            && native(&url)
+            && matches!(url.path(), "/meta" | "/models")
+            && request.body.is_empty()
+            && let Some(proxy) = &self.fusion_proxy
+        {
+            match proxy.client(Target::Catalog) {
+                Ok(Some(client)) => fusion_proxy::send(&client, request).await,
+                Ok(None) => return self.forward(request, ctx).await,
+                Err(e) => Err(e),
+            }
         } else {
             match model_request(&request, &url, self.fusion.active(ctx)) {
                 Ok(None) => return self.forward(request, ctx).await,

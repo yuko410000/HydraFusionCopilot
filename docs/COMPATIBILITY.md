@@ -1,6 +1,36 @@
 # HydraFusionCopilot 兼容范围和排错
 
-本版面向 Windows x64。支持 VS Code 原生 Copilot、独立终端和 WebSocket Host。程序不修改原版 Copilot、Codex、系统 PATH 或 VS Code 用户设置。
+本版面向 Windows x64 和 GNU/Linux x64（含 WSL2）。支持 VS Code 原生 Copilot、独立终端和 WebSocket Host。程序不修改原版 Copilot、Codex、系统 PATH 或 VS Code 用户设置。
+
+## Linux 和 WSL2
+
+请在实际运行 Agent Host 的发行版内[安装和配置](../README.md#linux-x64-和-wsl2)。WSL 工作区、远程扩展宿主和远程 Agent Host 不是同一概念。VS Code 1.151.1 的 `chat.agentHost.copilot.runtimePath` [只转发给本地宿主](https://github.com/microsoft/vscode/blob/5333c1dd678257d8b3d71cbd683e0923ad2d3d0d/src/vs/platform/agentHost/common/agentHostConfigurationSync.ts#L124)。远程会话需要支持 [Open Host Settings](https://github.com/microsoft/vscode/blob/5333c1dd678257d8b3d71cbd683e0923ad2d3d0d/src/vs/sessions/contrib/providers/agentHost/browser/agentHostSettings.contribution.ts#L61) 和宿主的 `runtimePath` 字段；若不提供，请使用独立终端或 WebSocket Host。清空该字段并重启宿主可恢复内置 Runtime。
+
+Linux 默认数据目录是 `${XDG_DATA_HOME:-$HOME/.local/share}/HydraFusionCopilot`。设置 `C3_HOME` 时必须是绝对路径，终端和宿主需指向同一目录。授权、模型快照和独立会话通过 AES-256-GCM 加密。`key.v1` 只保存 WSL 的 Windows 用户 DPAPI 密文或普通 Linux 的密钥环条目标识。两种后端都不回退到明文。不要只复制账号文件、删除密钥或让 Windows 和 Linux 共用同一数据目录。
+
+| 现象 | 检查方法 |
+| --- | --- |
+| WSL 无法解锁或打开浏览器 | 确认当前 Windows 用户、WSL 互操作、`/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe` 和 localhost 转发可用。VS Code Server 进程也需要互操作权限。 |
+| 无法访问 Linux 密钥环 | 确认 `/usr/bin/secret-tool` 已安装，且终端和宿主能访问同一个已解锁的 Secret Service。无会话总线的 SSH 环境不能仅靠安装命令行工具解决。 |
+| Runtime 无法执行 | 在 Linux 文件系统解压，确认程序和 `runtime/copilot` 具有执行权限且目录未挂载 `noexec`。运行 `bash install-runtime.sh` 和 `./HydraFusionCopilot doctor`。使用自定义 Cargo 输出目录时，安装器可用 `--destination` 在程序旁创建 `runtime`。 |
+
+## Fusion 分流
+
+用于 VS Code 原生 Fusion 编排及可选的 Copilot 模型目录。[命令与 JSON 对照](../README.md#fusion-分流可选)。`vscode fusion-proxy` 和 `vscode fusion-proxy show` 都只读本地配置，不发请求、不测试连通性。配置按 Hydra 数据目录保存，不按工作区或账号保存：
+
+- Windows：`%LOCALAPPDATA%\HydraFusionCopilot\vscode\fusion-proxy.json`
+- Linux / WSL：`${XDG_DATA_HOME:-$HOME/.local/share}/HydraFusionCopilot/vscode/fusion-proxy.json`
+- 设置 `C3_HOME` 时改用该目录下的 `vscode/fusion-proxy.json`，要与运行中的宿主一致。
+
+优先读取 JSON；仅在它不存在时，Linux 才读取旧版 `vscode/fusion-socks5-port`，等价于 `mixed 端口号`。两者都没有时跟随 SDK。用 `off` 明确停用而不是删除 JSON，以免重新启用旧配置。`vscode setup` 不会重置分流。
+
+`set` 只接受无凭据的 HTTP、HTTPS 或 SOCKS5h 代理地址，不支持额外路径、查询和片段。SOCKS5h 由代理解析目标域名，需指定端口。`mixed` 要求 Agent Host 环境中的 `HTTPS_PROXY`（未设置时读 `https_proxy`）指向同时接受 HTTP 和 SOCKS5 的端口，例如 `http://主机:7890`。可指定端口核对，不必写死 WSL 网关。终端环境不一定与宿主相同；只改编排出口无需重启，但更改宿主环境变量或升级可执行文件后需重新启动宿主。
+
+以 Mihomo 为例，在通用规则之前添加 `AND,((IN-TYPE,SOCKS5),(DOMAIN-SUFFIX,githubcopilot.com),(NETWORK,TCP),(DST-PORT,443)),出口名称`，替换为现有节点或策略组并重载。该规则看不到 HTTPS 路径，也会匹配其他应用通过 SOCKS5 访问同一域名的连接。Hydra 不修改系统代理或第三方规则。
+
+默认只分流编排。`--include-catalog` 额外覆盖 Copilot HTTPS 域名下无正文的 `GET /meta` 和 `GET /models`，不覆盖 GitHub 登录、其他 API 或推理。模型目录由 Runtime 共享，可能在创建会话之前已读取；切换该选项或目录出口后重启 Agent Host 刷新，包括普通 Copilot 会话的可选型号。
+
+JSON 无法解析时不能确认范围，目录和编排请求均会报错。端口不匹配、环境缺失或专用连接失败时，受分流的请求不会使用上次缓存的其他配置或自动重试直连。可用 `vscode fusion-proxy off` 恢复 SDK 默认。若先提示「路由失败，继续使用 Claude」再报「不允许使用非 GPT 模型」，后者是本机拦截非 GPT 回退，不代表 Claude 已执行；还需排查前一次路由失败的原因。
 
 ## 原生 Copilot
 
@@ -8,6 +38,7 @@
 
 | 现象 | 检查方法 |
 | --- | --- |
+| 模型不知道自己的型号或执行身份配置无效 | 在运行 Agent Host 的系统中执行 `vscode identity show` 核对路径。缺少文件默认关闭；JSON 损坏会在发送订阅推理前报错，可用 `vscode identity full` 重写配置或以 `off` 关闭。[三种模式](../README.md#执行身份可选)只影响原生 GPT，模型的自述不能代替执行回执。 |
 | 浏览器显示 `invalid_authorize_request`，参数为 `ext_agent_host_id` | 关闭旧授权页，若终端仍在等待请按 `Ctrl+C`，用新版程序重新运行 `vscode setup`。程序会按 [OpenAI 主机标识规范](https://developers.openai.com/siwc/token-sharing-open-source#a-client-vs-an-agent-host) 自动替换旧版无效值，同一数据目录的后续登录复用同一标识。无需删除账号文件。 |
 | 没有预期的 GPT | 在本机 Agents 的 **Copilot** 栏查找原生型号。核对当前配置文件的 `runtimePath`、原生账号目录和策略、`vscode setup` 输出的订阅型号。没有对应原生型号时不会临时创建 BYOK 选项。 |
 | 看不到 Standard / Fast | 使用新版 `vscode setup` 刷新订阅目录，重启后展开具体 GPT 或 **HydraFusion · GPT**，不是原版 Fusion。旧快照、禁用型号、无 Fast 能力的订阅不会提供速度变体。需支持同厂商 `-fast` 配对的原生选择器。 |
@@ -16,7 +47,7 @@
 | HydraFusion · GPT 不能粘贴截图 | 升级后完全退出并重启 VS Code。Standard / Fast 共用图片能力；只有可选 GPT 在 Copilot 和订阅目录中均声明支持图片时才开启。若目录不一致，可直接选择支持图片的 GPT。 |
 | `502`、`504` 或流中断 | 连接失败或响应不完整通常返回 502，超时返回 504；已经开始输出的请求通过流内错误报告。先检查已有改动和网络状态。Hydra 不重发可能已计费的请求；若原生 Cascade 交由方案中的模型完成修复，会另行提示。 |
 | 审查中发送「引导」后提示重复路由 | 完全退出并重新启动 VS Code，确认已加载 V0.0.2 或更新版本。上一轮完成后，新路由不再需要等待会话空闲。同轮重复请求仍会阻止。 |
-| Fusion 提示「路由失败，继续使用 GPT」 | 若原始方案含订阅外型号，尚未推理且 Runtime 指定了双方允许的 GPT，本轮可用该模型回答。看到「未执行 Fusion 审查」表示本轮没有经过多模型复核。若回退也被拒绝，检查 `vscode setup` 的订阅目录和 `--pool`，可手动改选可用 GPT。 |
+| Fusion 提示「路由失败，继续使用 GPT」 | 原生入口不会仅因顶层备用是 Claude 而拒绝方案。若原始方案越界，尚未推理且 Runtime 指定了双方允许的 GPT，本轮可用该模型回答。看到「未执行 Fusion 审查」表示本轮没有经过多模型复核。若回退也被拒绝，检查 `vscode setup` 的订阅目录和 `--pool`，可手动改选可用 GPT。 |
 | 仍看到 `Hydra-chatgpt` 或没有上下文菜单 | 确认已重载新版 Runtime，重新选择 Copilot 栏的型号。上下文切换需要原生目录和订阅都提供不同的上下文档位。 |
 | 同一个 GPT 出现两次 | 删除旧版手动添加的 HydraFusionCopilot 模型组及其密钥。其他自行配置的第三方组独立管理。 |
 | `400 Hydra 本地工具校验失败` | 本次请求还没发到 ChatGPT。下标从 0 开始，按移除可展开的搜索标记后的工具列表计算。比如 `tools[0].tools[1].type=web_search` 指第一个工具组的第二项。只有提示 `type=tool_search` 时才需尝试关闭 VS Code 的 **Search Tools（工具搜索）**，再新建 Copilot 会话。 |

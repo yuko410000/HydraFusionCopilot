@@ -1,10 +1,13 @@
-//! Small atomic files. Both local session transcripts and credentials are
-//! sealed with user-scoped Windows DPAPI before they are persisted.
+//! Small atomic files. Seal transcripts and credentials before persistence.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 use crate::{
     catalog::Selection,
     metrics::{Report, Tokens},
 };
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::protect;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -47,11 +50,18 @@ pub fn home() -> Result<PathBuf> {
         ensure!(Path::new(&root).is_absolute(), "C3_HOME 需要使用绝对路径");
         return Ok(root.into());
     }
+    #[cfg(windows)]
     let root = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("HOME"))
         .context("找不到用户目录")?;
+    #[cfg(target_os = "linux")]
+    let root = std::env::var_os("XDG_DATA_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
+        .context("找不到 Linux 用户数据目录")?;
     ensure!(Path::new(&root).is_absolute(), "用户目录需要使用绝对路径");
-    Ok(PathBuf::from(root).join(env!("CARGO_PKG_NAME")))
+    Ok(Path::new(&root).join(env!("CARGO_PKG_NAME")))
 }
 #[cfg(windows)]
 pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> Result<zeroize::Zeroizing<Vec<u8>>> {
@@ -104,10 +114,6 @@ pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> Result<zeroize::Zeroizing<
         LocalFree(out.pbData.cast());
         Ok(copy)
     }
-}
-#[cfg(not(windows))]
-pub(crate) fn protect(_bytes: &[u8], _encrypt: bool) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    bail!("当前版本仅支持 Windows 用户级加密存储")
 }
 /// Numerical data from Copilot's session.metadata.getContextAttribution.
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -436,6 +436,66 @@ async fn native_quota_pause_does_not_offer_a_terminal_command() -> Result<()> {
 }
 
 #[tokio::test]
+async fn execution_identity_reloads_without_changing_history_or_replacing_instructions()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = identity::path(root.path());
+    let (mut handler, fake) = fixture(4)?;
+    handler.identity_path = Some(path.clone());
+    let raw = json!({"model":"gpt-test","instructions":"Original instructions.","input":"test"});
+    assert_eq!(request(&handler, &raw).await?.status, 200);
+    assert!(!path.exists());
+    for mode in [IdentityCommand::Model, IdentityCommand::Full] {
+        configure_identity(root.path(), Some(mode))?;
+        assert_eq!(request(&handler, &raw).await?.status, 200);
+    }
+    for bad in [
+        r#"{"mode":"secret"}"#,
+        r#"{"mode":"full","model":"secret"}"#,
+    ] {
+        storage::atomic(&path, bad.as_bytes())?;
+        let rejected = request(&handler, &raw).await?;
+        assert_eq!(rejected.status, 400);
+        let text = body(rejected).await?;
+        assert!(text.contains("execution-identity.json") && !text.contains("secret"));
+    }
+    configure_identity(root.path(), Some(IdentityCommand::Off))?;
+    assert_eq!(request(&handler, &raw).await?.status, 200);
+    let log = fake.log.lock();
+    assert_eq!(log.len(), 4);
+    assert_eq!(log[0]["instructions"], raw["instructions"]);
+    assert_eq!(log[3], log[0]);
+    for req in &log[1..3] {
+        assert_eq!(req["input"], log[0]["input"]);
+        assert_eq!(
+            req["instructions"],
+            "Original instructions.\n\n<execution_identity>\n<model>gpt-test</model>\n</execution_identity>"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn execution_identity_handles_missing_but_not_malformed_instructions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    configure_identity(root.path(), Some(IdentityCommand::Full))?;
+    let (mut handler, fake) = fixture(1)?;
+    handler.identity_path = Some(identity::path(root.path()));
+    let mut raw = json!({"model":"gpt-6.3-astra","input":"test","instructions":["keep"]});
+    let rejected = request(&handler, &raw).await?;
+    assert_eq!(rejected.status, 400);
+    assert!(body(rejected).await?.contains("instructions"));
+    assert!(fake.log.lock().is_empty());
+    raw.as_object_mut().unwrap().remove("instructions");
+    assert_eq!(request(&handler, &raw).await?.status, 200);
+    assert_eq!(
+        fake.log.lock()[0]["instructions"],
+        "<execution_identity>\n<model>gpt-6.3-astra</model>\n</execution_identity>"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_gpt_only_uses_the_plan_and_never_retries_on_github() -> Result<()> {
     let (handler, fake) = fixture(1)?;
     let raw = json!({
@@ -1758,7 +1818,7 @@ async fn native_speed_stdio() -> Result<()> {
         .parent()
         .and_then(Path::parent)
         .context("找不到构建目录")?
-        .join("HydraFusionCopilot.exe");
+        .join(format!("HydraFusionCopilot{}", env::consts::EXE_SUFFIX));
     let mut child = Command::new(exe)
         .args(["--server", "--stdio", "--no-auto-update"])
         .current_dir(cwd.path())

@@ -24,8 +24,11 @@ pub(super) async fn read(reply: &mut CopilotHttpResponse) -> Result<Value> {
 }
 
 // CAPI 使用 snake_case，Runtime 使用 camelCase，并可能补充备用、追问和升级目标。
-pub(super) fn outside(value: &Value, allowed: impl Fn(&str) -> bool) -> Result<Option<String>> {
-    fn collect<'a>(v: &'a Value, models: &mut Vec<&'a str>) -> Result<()> {
+pub(super) fn outside(
+    value: &Value,
+    allowed: impl Fn(&str, bool) -> bool,
+) -> Result<Option<String>> {
+    fn collect<'a>(v: &'a Value, root: bool, models: &mut Vec<(&'a str, bool)>) -> Result<()> {
         match v {
             Value::Object(o) => {
                 for (k, v) in o {
@@ -38,15 +41,24 @@ pub(super) fn outside(value: &Value, allowed: impl Fn(&str) -> bool) -> Result<O
                             .as_str()
                             .filter(|id| valid_id(id))
                             .context("Fusion 方案的模型标识无效")?;
-                        models.push(id);
+                        // 只有顶层备用声明不代表已分配步骤；嵌套的修复和升级方案仍须完整检查。
+                        let standby = root
+                            && matches!(
+                                k.as_str(),
+                                "fallbackModel"
+                                    | "fallbackModelId"
+                                    | "fallback_model"
+                                    | "fallback_model_id"
+                            );
+                        models.push((id, standby));
                     } else {
-                        collect(v, models)?;
+                        collect(v, false, models)?;
                     }
                 }
             }
             Value::Array(a) => {
                 for v in a {
-                    collect(v, models)?;
+                    collect(v, false, models)?;
                 }
             }
             _ => (),
@@ -54,7 +66,9 @@ pub(super) fn outside(value: &Value, allowed: impl Fn(&str) -> bool) -> Result<O
         Ok(())
     }
     let mut ids = Vec::new();
-    collect(value, &mut ids)?;
+    collect(value, true, &mut ids)?;
     ensure!(!ids.is_empty(), "Fusion 方案缺少可核对的模型");
-    Ok(ids.into_iter().find(|m| !allowed(m)).map(str::to_owned))
+    Ok(ids
+        .into_iter()
+        .find_map(|(id, standby)| (!allowed(id, standby)).then(|| id.to_owned())))
 }

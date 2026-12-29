@@ -55,9 +55,9 @@ fn token_rotation_and_scope() -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg_attr(target_os = "linux", ignore = "需要可用的 Linux 密钥环或 WSL DPAPI")]
 #[tokio::test]
-async fn dpapi_refresh_and_local_logout() -> Result<()> {
+async fn sealed_refresh_and_local_logout() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let net = client()?;
     for label in ["", "../other", "a/b", "A"] {

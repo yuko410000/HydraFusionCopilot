@@ -2,9 +2,7 @@
 use super::{Progress, model_id, plan};
 use crate::{catalog::Model, router::upstream_error, wire};
 use anyhow::{Context, Result, ensure};
-use copilot_sdk::{
-    Client, CopilotHttpRequest, CopilotHttpResponse, CopilotRequestContext, CopilotRequestError,
-};
+use copilot_sdk::{Client, CopilotHttpRequest, CopilotHttpResponse, CopilotRequestContext};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
@@ -35,6 +33,7 @@ struct OutsidePlan(String);
 #[derive(Default)]
 struct Turn {
     attempt: Option<String>,
+    tier: Option<&'static str>,
     rejected_model: Option<String>,
     allowed: HashSet<String>,
     steps: Vec<(String, String)>,
@@ -55,6 +54,8 @@ struct Child {
 
 pub(crate) struct Claim {
     pub role: String,
+    pub tier: &'static str,
+    pub fallback: bool,
     child_usage: Option<Arc<AtomicUsize>>,
 }
 
@@ -124,7 +125,13 @@ impl Turn {
     }
 
     fn check(&self, data: &Value) -> Result<()> {
-        if let Some(id) = plan::outside(data, |id| self.allowed.contains(id))? {
+        if let Some(id) = plan::outside(data, |id, standby| {
+            self.allowed.contains(id)
+                || (standby
+                    && id
+                        .strip_prefix("claude-")
+                        .is_some_and(|suffix| !suffix.is_empty()))
+        })? {
             return Err(OutsidePlan(id).into());
         }
         Ok(())
@@ -367,6 +374,8 @@ impl Turn {
         );
         Ok(Claim {
             role: "subagent".into(),
+            tier: self.tier.context("未确认 Fusion 子代理所属档位")?,
+            fallback: false,
             child_usage: Some(child.usage.clone()),
         })
     }
@@ -410,9 +419,7 @@ impl NativeFusion {
         request: CopilotHttpRequest,
         models: &[Model],
         expected_tier: Option<&str>,
-        forward: impl AsyncFnOnce(
-            CopilotHttpRequest,
-        ) -> Result<CopilotHttpResponse, CopilotRequestError>,
+        forward: impl AsyncFnOnce(CopilotHttpRequest) -> Result<CopilotHttpResponse>,
     ) -> Result<CopilotHttpResponse> {
         let session = ctx
             .session_id
@@ -459,9 +466,7 @@ impl NativeFusion {
         .map_err(|_| upstream_error(504, "读取 Fusion 会话目录超时"))??;
         let allowed = candidates(&list, tier, models)?;
         ensure!(!ctx.cancel.is_cancelled(), "Fusion 已取消");
-        let mut response = forward(request)
-            .await
-            .map_err(|_| upstream_error(502, "无法连接 GitHub Fusion 路由"))?;
+        let mut response = forward(request).await?;
         if response.status != 200 {
             turn.send_modify(|t| {
                 t.progress.stopped = Some(format!(
@@ -473,7 +478,11 @@ impl NativeFusion {
         }
         let raw = plan::read(&mut response).await?;
         let mut accepted = Ok(());
-        turn.send_modify(|t| accepted = t.accept(&raw, allowed));
+        turn.send_modify(|t| {
+            // 按实际路由记录档位，不从可能已排队切换的界面选项推断。
+            t.tier = Some(tier);
+            accepted = t.accept(&raw, allowed);
+        });
         accepted?;
         Ok(response)
     }
@@ -605,8 +614,10 @@ impl NativeFusion {
             loop {
                 let mut claim = Ok(None);
                 turn.send_if_modified(|t| {
-                    claim = t.claim(model, logical, input, compaction, raw);
-                    if let Ok(Some(role)) = &claim
+                    claim = t
+                        .claim(model, logical, input, compaction, raw)
+                        .map(|role| role.map(|r| (r, t.tier, t.rejected_model.is_some())));
+                    if let Ok(Some((role, ..))) = &claim
                         && !matches!(role.as_str(), "compaction" | "judge" | "critic")
                         && let Some(agent) = ctx.agent_id.as_deref().filter(|id| !id.is_empty())
                     {
@@ -614,9 +625,11 @@ impl NativeFusion {
                     }
                     false
                 });
-                if let Some(role) = claim? {
+                if let Some((role, tier, fallback)) = claim? {
                     return Ok(Some(Claim {
                         role,
+                        tier: tier.context("未确认 Fusion 推理档位")?,
+                        fallback,
                         child_usage: None,
                     }));
                 }
@@ -920,6 +933,7 @@ mod tests {
         let fusion = NativeFusion::default();
         let turn = fusion.turn("s");
         turn.send_modify(|t| {
+            t.tier = Some("max");
             t.progress.id = Some("f".into());
             t.progress
                 .active
@@ -966,6 +980,44 @@ mod tests {
             fusion.observe("s", "session.idle", &Value::Null),
             Some(FusionNotice::Error(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn unused_claude_fallback_does_not_authorize_a_claude_call() -> Result<()> {
+        let gpt = "gpt-6.3-astra";
+        let claude = "claude-opus-5.5";
+        let mut turn = Turn::default();
+        turn.accept(
+            &json!({"steps":[{"role":"generation","model_id":gpt}],"fallback_model_id":claude}),
+            HashSet::from([gpt.into()]),
+        )?;
+        turn.observe(
+            "session.fusion_resolved",
+            &json!({
+                "fusionId":"f","routeSource":"capi_plan","pattern":"single",
+                "primaryModel":gpt,"fallbackModel":claude,"followUpModel":gpt
+            }),
+        )?;
+        let input = wire::hash(&json!("task"));
+        assert_eq!(
+            turn.claim(gpt, "primary", input, false, &Value::Null)?
+                .as_deref(),
+            Some("single")
+        );
+        assert!(
+            turn.claim(claude, "fallback", input, false, &Value::Null)
+                .is_err()
+        );
+        for invalid in [
+            json!({"fallbackModel":claude,"followUpModel":claude}),
+            json!({"fallbackModel":claude,"steps":[{"role":"repair","model_id":claude}]}),
+            json!({"escalation":{"target":{"fallbackModel":claude}}}),
+            json!({"fallbackModel":"claude-invalid id"}),
+            json!({"fallbackModel":"claude-"}),
+        ] {
+            assert!(turn.check(&invalid).is_err());
+        }
         Ok(())
     }
 

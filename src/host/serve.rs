@@ -339,6 +339,10 @@ async fn handshake_negotiates_host_versions_before_subscribing() -> Result<()> {
         let reply: Value = serde_json::from_str(frame.to_text()?)?;
         if expected.is_string() {
             assert_eq!(reply["result"]["protocolVersion"], expected, "{reply}");
+            assert_eq!(
+                reply["result"]["environment"]["pathStyle"],
+                if cfg!(windows) { "windows" } else { "posix" }
+            );
             let _: InitializeResult = serde_json::from_value(reply["result"].clone())?;
             let _: RootState =
                 serde_json::from_value(reply["result"]["snapshots"][0]["state"].clone())?;
@@ -997,7 +1001,7 @@ impl Peer {
             return Ok(
                 json!({"protocolVersion":version,"serverSeq":seq,"defaultDirectory":h.dir,
                 "serverInfo":{"name":"HydraFusionCopilot","version":env!("CARGO_PKG_VERSION")},
-                "environment":{"pathStyle":"windows"},"snapshots":snapshots}),
+                "environment":{"pathStyle":if cfg!(windows) {"windows"} else {"posix"}},"snapshots":snapshots}),
             );
         }
         let presence = self.client.as_mut().context("请先初始化 AHP 连接")?;

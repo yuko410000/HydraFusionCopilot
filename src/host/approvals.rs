@@ -48,8 +48,16 @@ fn protected(entries: &[SensitiveLocation], cwd: &Path, data: &PermissionRequest
             return false;
         }
         let normalize = |p: &Path| -> PathBuf {
-            let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
-            PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+            #[cfg(windows)]
+            {
+                let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+                PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+            }
+            #[cfg(unix)]
+            {
+                // WSL 挂载盘可能不区分大小写，但目录分隔符仍是斜杠。
+                PathBuf::from(p.to_string_lossy().to_lowercase())
+            }
         };
         let file = normalize(&cwd.join(path));
         entries.iter().all(|loc| {
@@ -228,7 +236,11 @@ mod tests {
     use super::*;
     #[test]
     fn edits_cover_moves_and_resolved_locations() -> Result<()> {
-        let cwd = Path::new(r"C:\sample");
+        let cwd = Path::new(if cfg!(windows) {
+            r"C:\sample"
+        } else {
+            "/sample"
+        });
         let config = json!({"sensitiveEditLocations":[{"path":".github/agents","isDirectory":true},{"path":"rules.md","isDirectory":false}]});
         let entries = locations(&config)?;
         let denied = |request: Value| {
@@ -238,6 +250,10 @@ mod tests {
             protected(&entries, cwd, &data)
         };
         assert!(denied(json!({"fileName":".GitHub/Agents/agent.md"})));
+        assert!(denied(
+            json!({"fileName":"normal","resolvedPath":cwd.join("RULES.md")})
+        ));
+        #[cfg(windows)]
         assert!(denied(
             json!({"fileName":"normal","resolvedPath":r"\\?\C:\sample\RULES.md"})
         ));

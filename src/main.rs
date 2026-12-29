@@ -65,6 +65,16 @@ enum Command {
 enum VscodeCommand {
     /// 授权 ChatGPT，让原生 Copilot 的 GPT 推理只使用此订阅
     Setup,
+    /// 设置原生 Fusion 编排出口，可选包含共享模型目录，不改变推理出口
+    FusionProxy {
+        #[command(subcommand)]
+        action: Option<vscode::FusionProxyCommand>,
+    },
+    /// 查看或设置原生 GPT 的执行身份标注
+    Identity {
+        #[command(subcommand)]
+        action: Option<vscode::IdentityCommand>,
+    },
 }
 #[derive(Subcommand)]
 enum UpstreamCommand {
@@ -149,6 +159,20 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 cli.options.limit,
             )
             .await?;
+        }
+        Some(Command::Vscode {
+            port,
+            action: Some(VscodeCommand::FusionProxy { action }),
+        }) => {
+            ensure!(port.is_none(), "Fusion 分流不使用 Host 的 --port 参数");
+            vscode::configure_fusion_proxy(&root, action)?;
+        }
+        Some(Command::Vscode {
+            port,
+            action: Some(VscodeCommand::Identity { action }),
+        }) => {
+            ensure!(port.is_none(), "执行身份不使用 Host 的 --port 参数");
+            vscode::configure_identity(&root, action)?;
         }
         Some(Command::Vscode { port, action: None }) => {
             let mut services = hydra_fusion_copilot::engine::Services::new(

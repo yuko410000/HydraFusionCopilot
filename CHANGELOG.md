@@ -6,6 +6,11 @@
 
 [安装与升级](docs/RELEASE-V0.0.2.md) · [完整差异](https://github.com/yuko410000/HydraFusionCopilot/compare/V0.0.1...V0.0.2)
 
+### Linux x64 补发
+
+- 新增面向 GNU/Linux x64 和 WSL2 的原生包，单独提供 SHA-256 校验文件。原 Windows 包不变。
+- 补发源码还支持可选的 Fusion 分流和执行身份提示，并允许原生 Fusion 声明未使用的 Claude 备用模型，仍不执行非 GPT 推理。
+
 ### 新增
 
 - VS Code 原生 Copilot 入口。运行 `vscode setup` 获取用户设置，无需另开 WebSocket Host。

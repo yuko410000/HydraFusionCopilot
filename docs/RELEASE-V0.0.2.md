@@ -1,8 +1,30 @@
-# HydraFusionCopilot V0.0.2 · Windows x64
+# HydraFusionCopilot V0.0.2 · Windows x64 / Linux x64
 
 **现在可以直接在 VS Code 的 Agents → Copilot 中使用 ChatGPT 订阅提供的 GPT。** 不必另开 WebSocket Host，也不必配置 API Key。工具执行、权限审批、会话历史和上下文压缩仍由 Copilot 管理。独立终端与 WebSocket Host 继续可用。
 
-## 安装与升级
+## Linux x64 / WSL2 补发
+
+按 **Agent Host 所在系统**选包。仅在 Windows 版 VS Code 打开 WSL 终端，仍应为 Windows 本地宿主选 Windows 包。Linux 包适用于 GNU/Linux x86-64（在 Ubuntu 22.04 / OpenSSL 3 上构建），发行包不含官方 Copilot Runtime。
+
+1. 下载 `HydraFusionCopilot-V0.0.2-linux-x64.tar.gz` 和 `HydraFusionCopilot-V0.0.2-linux-x64.tar.gz.sha256`，不要选自动生成的 Source code。在下载目录校验，**校验通过后**再解压到新的固定目录：
+
+   ```bash
+   sha256sum -c HydraFusionCopilot-V0.0.2-linux-x64.tar.gz.sha256
+   ```
+
+2. 在解压目录安装官方 Linux Runtime，检查握手，并按需设置 VS Code 原生入口：
+
+   ```bash
+   bash install-runtime.sh
+   ./HydraFusionCopilot doctor
+   ./HydraFusionCopilot vscode setup
+   ```
+
+3. Linux 桌面把输出的 `chat.agentHost.copilot.runtimePath` 合并到 VS Code 用户设置；WSL / SSH 远程 Agent Host 通过 **Open Host Settings** 将输出的 `runtimePath` 合并到宿主设置。重启对应的宿主。Linux 单独授权，不复用 Windows 账号文件。前置条件和离线安装见 [Linux x64 和 WSL2 指南](https://github.com/yuko410000/HydraFusionCopilot/blob/main/README.md#linux-x64-和-wsl2)。
+
+Linux 补发版包含可选的 Fusion 分流和执行身份提示，并允许原生 Fusion 声明未使用的 Claude 备用模型，但不会执行它。原 Windows ZIP、`SHA256SUMS.txt` 和 `V0.0.2` 标签不变；以下原版说明按 Windows 首发版记录。
+
+## Windows x64 安装与升级
 
 1. 下载本页 **Assets** 中的 `HydraFusionCopilot-V0.0.2-windows-x64.zip` 和 `SHA256SUMS.txt`，不要选自动生成的 Source code。用 PowerShell 计算 ZIP 的 SHA-256，与校验文件逐字核对；不一致请勿运行。
 

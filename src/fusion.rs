@@ -23,7 +23,7 @@ use std::time::Duration;
 #[cfg(feature = "fusion-preview")]
 use tokio::sync::watch;
 mod native;
-pub(crate) use native::{FusionNotice, NativeFusion};
+pub(crate) use native::{Claim, FusionNotice, NativeFusion};
 mod plan;
 #[cfg(feature = "fusion-preview")]
 mod review;
@@ -258,7 +258,7 @@ struct RepairHandoff {
 }
 
 /// Only expose catalog IDs or a short, validated model name in status text.
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 80
         && s.bytes()

@@ -11,7 +11,9 @@
 
 High 的 Astra 是首份方案的条件修复角色，不是备用或宿主重排。两轮实际推理均使用 ChatGPT 订阅。核对了回答含 `clamp`、NaN 和测试内容，未执行回答中的示例。这里验证的是 VS Code 使用的 stdio 入口，不是界面自动化。其他问题可能得到不同分工；目录没有 Claude 不是使用条件，也不能据此推断地区与分工的因果关系。
 
-选择 **Copilot Fusion → High / Max** 时，GitHub 负责路由。Hydra 不设置云端候选名单、不改写角色、不自动换档，原生方案、Runtime 补充目标和实际推理都必须符合当前会话和订阅的交集。未选档的新 `fusion` 会话优先 High；普通 Auto、显式档位和恢复的会话不被改写。
+选择 **Copilot Fusion → High / Max** 时，GitHub 负责路由。Hydra 不设置云端候选名单、不改写角色、不自动换档。所有执行角色和实际推理都必须符合当前会话和订阅的交集。未选档的新 `fusion` 会话优先 High；普通 Auto、显式档位和恢复的会话不被改写。
+
+**备用声明与实际调用**：原生入口允许 GitHub 方案或 Runtime 事件仅在顶层备用字段列出 Claude。例如 Max · Single 的主模型和追问均为 Astra 时，备用 Opus 不阻止 Astra 执行。此例外不授权任何 Claude 调用，不适用于嵌套目标，也不适用于独立 `fusion-preview` 严格模式。下方离线回放的 Max 样例使用模拟 Claude 备用，核对只有一次 GPT 推理。
 
 **引导与轮次**：用 SDK 在 Judge 开始时发送 `DeliveryMode::Immediate`。Runtime 可以在第一轮完成后、会话空闲前为引导发起新路由。V0.0.2 在已确认交付且 `attemptId` 改变时开始下一轮，同一轮仍只允许一次路由。
 
@@ -28,6 +30,10 @@ Cascade 起草或审查调用失败后，只接受 Runtime 明确指向原方案
 ```powershell
 cargo test --locked --offline --lib native_fusion_replay -- --ignored --nocapture
 ```
+
+回放先写入无效的[分流配置](COMPATIBILITY.md#fusion-分流)，核对编排和推理请求均为零，再用 `off` 恢复 SDK 转发，在同一 Runtime 中完成后续场景。这项测试不验证外部代理的实际节点。
+
+回放还在同一宿主切换[执行身份](../README.md#执行身份可选)模式，核对起草、审查、修复、单模型、回退和并行子代理的订阅请求。切回普通 GPT 后只标型号；身份块不进入对话输入或 GitHub 编排正文。
 
 回放还检查中间没有 `session.idle` 的排队场景：保留队列中断 Single 或 Cascade 后由新尝试重新路由，以及 Fusion 完成后按已确认的延迟切换使用普通 GPT 或原生非 GPT 模型。多个切换排队时验证取消后一项不丢失前一项，取消未命中时仍按原顺序执行。普通中断清除尚未执行的 Fast 选择，`flushQueued=true` 保留排队项。
 
@@ -56,6 +62,17 @@ cargo test --locked --offline --lib native_fusion_replay -- --ignored --nocaptur
 回放会通过 SDK 附加合成 PNG，检查图片到达起草模型的 `input_image`、图片数据未进入路由请求。Judge 连续两次使用只读 `view`，每次都核对后续输入含对应文件内容；再分别模拟审查和起草断流，核对修复交接及提示。此测试不操作系统剪贴板，也不请求付费视觉推理。
 
 `native_fusion_stdio_live` 另需先构建默认程序、完成 `vscode setup` 并显式授权。`C3_NATIVE_TEST=fusion-stdio-catalog` 只查目录；`fusion-stdio-live` 和 `fusion-stdio-max` 分别会提交真实 High 和 Max 合成题并消耗订阅额度。Cargo 的 `--offline` 不限制运行时联网。
+
+### 目录出口与备用型号对照
+
+2026 年 12 月 29 日，在 Windows 用 Runtime 1.0.129、同一库存迁移合成题和四个空历史会话测试。临时探针让编排请求均经同一香港节点，分别让模型目录沿用 SDK 或使用该节点。实际目录请求都是 `GET /meta`，没有单独的策略请求。四次编排均返回 HTTP 200，拦截了全部模型推理。
+
+| 目录出口 | 账号和会话目录中的 Claude 数 / 总数 | High 备用 | Max 备用 |
+| --- | --- | --- | --- |
+| SDK 默认 | 9 / 30 | GPT-6.1 Sol | Claude Opus 5.5 |
+| 与编排同一香港节点 | 0 / 21 | GPT-6.1 Sol | GPT-6 Sol |
+
+两组原始 High 均为 Sol 起草、Luna 审查、Astra 修复，Max 均为 Astra 单模型。变化出现在目录和 Runtime 补充的备用型号。每档每组仅一次，不能据此保证云端今后永不返回 Claude。该对照不包含 GitHub 网站、Git 操作或 ChatGPT 推理的分流。
 
 ### Fast 请求与真实服务档位
 

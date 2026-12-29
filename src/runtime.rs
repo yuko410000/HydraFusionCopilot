@@ -16,25 +16,55 @@ use std::{
 
 pub const CLI_VERSION: &str = "1.0.129";
 pub const PROTOCOL: u32 = 4;
+#[cfg(windows)]
 const RUNTIME_SHA256: &str = "6fbee884af6adbca811a089e1a450b00c6d20829dfe8d378e94157bda6068ed9";
+#[cfg(target_os = "linux")]
+const RUNTIME_SHA256: &str = "d1eadd609a339dfd7131a677b375885dee1eeedf27fffe93c06a40d1db0a5bb3";
+#[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
+compile_error!("HydraFusionCopilot requires Windows x64 or Linux x64");
+
+pub(crate) const PROGRAM: &str = if cfg!(windows) {
+    "copilot.exe"
+} else {
+    "copilot"
+};
+const INSTALLER: &str = if cfg!(windows) {
+    "install-runtime.ps1"
+} else {
+    "install-runtime.sh"
+};
 
 pub fn runtime_path() -> Result<PathBuf> {
     // Resolve relative to this program, never the project an agent is inspecting.
     let exe = env::current_exe()?;
     let dir = exe.parent().context("找不到程序目录")?;
-    let mut paths = vec![dir.join("runtime/copilot.exe")];
+    let mut paths = vec![dir.join("runtime").join(PROGRAM)];
+    #[cfg(test)]
+    if dir.ends_with("deps")
+        && let Some(profile) = dir.parent()
+    {
+        paths.push(profile.join("runtime").join(PROGRAM));
+    }
     if cfg!(debug_assertions) || dir.file_name().is_some_and(|p| p == "release") {
         for parent in dir.ancestors().take(4) {
             if parent.file_name().is_some_and(|p| p == "target")
                 && let Some(root) = parent.parent()
             {
-                paths.push(root.join(".tools/copilot/copilot.exe"));
+                let tools = if cfg!(windows) {
+                    "copilot"
+                } else {
+                    "copilot-linux-x64"
+                };
+                paths.push(root.join(".tools").join(tools).join(PROGRAM));
             }
         }
     }
-    paths.into_iter().find(|p| p.is_file()).context(
-        "缺少 Copilot Runtime。请运行项目的 scripts/bootstrap.ps1 或发布包的 install-runtime.ps1",
-    )
+    paths.into_iter().find(|p| p.is_file()).with_context(|| {
+        format!(
+            "缺少 Copilot Runtime。请运行项目的 scripts/bootstrap.{} 或发布包的 {INSTALLER}",
+            if cfg!(windows) { "ps1" } else { "sh" }
+        )
+    })
 }
 
 pub fn verify_runtime(path: &Path) -> Result<()> {
@@ -43,8 +73,17 @@ pub fn verify_runtime(path: &Path) -> Result<()> {
     std::io::copy(&mut file, &mut sha)?;
     ensure!(
         format!("{:x}", sha.finalize()) == RUNTIME_SHA256,
-        "Copilot Runtime 校验失败，需使用已锁定的 Windows x64 {CLI_VERSION}"
+        "Copilot Runtime 校验失败，需使用已锁定的 {} x64 {CLI_VERSION}",
+        if cfg!(windows) { "Windows" } else { "Linux" }
     );
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            file.metadata()?.permissions().mode() & 0o111 != 0,
+            "Copilot Runtime 缺少执行权限，请检查 chmod +x 和挂载选项"
+        );
+    }
     Ok(())
 }
 
@@ -78,6 +117,16 @@ pub(crate) fn child_env(home: &Path) -> BTreeMap<OsString, OsString> {
         .collect();
     child.insert("LOCALAPPDATA".into(), home.join("cache").into());
     child.insert("APPDATA".into(), home.join("config").into());
+    #[cfg(target_os = "linux")]
+    for (name, dir) in [
+        ("HOME", ""),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"),
+    ] {
+        child.insert(name.into(), home.join(dir).into());
+    }
     child.insert("COPILOT_CLI_AUTO_UPDATE".into(), "false".into());
     child.insert("COPILOT_CLI_DISABLE_WEBSOCKET_RESPONSES".into(), "1".into());
     child

@@ -8,7 +8,7 @@
 
 ## VS Code 原生入口
 
-`vscode setup` 使用本应用的 ChatGPT 授权读取支持工具的 GPT 目录。模型能力快照和账号绑定经 Windows DPAPI 保护。只需在用户设置中指定 `chat.agentHost.copilot.runtimePath`，VS Code 仍加载自己的 SDK。
+`vscode setup` 使用本应用的 ChatGPT 授权读取支持工具的 GPT 目录。模型能力快照和账号绑定由系统用户密钥保护。本地用户设置使用 `chat.agentHost.copilot.runtimePath`，远程 Agent Host 使用[宿主根配置](COMPATIBILITY.md#linux-和-wsl2)的 `runtimePath`，VS Code 仍加载自己的 SDK。
 
 ```text
 VS Code Copilot SDK ↔ HydraFusionCopilot（stdio）↔ 官方 Copilot Runtime
@@ -22,7 +22,7 @@ VS Code Copilot SDK ↔ HydraFusionCopilot（stdio）↔ 官方 Copilot Runtime
 
 VS Code 通过原生目录的 `billing.tokenPrices` 或 `billing.token_prices` 生成上下文切换菜单。保留原有价格字段，按订阅窗口设置两个档位的大小。新建和切换时按 SDK 的 `contextTier` 向 Runtime 提供窗口、输入和输出预算。恢复会话时如果宿主没有提供型号或档位，先读 `session.model.getCurrent`，再用 `session.options.update` 恢复 GPT 的预算。历史、压缩时机和工具调用仍由原生 Runtime 管理。
 
-速度使用 VS Code 的[同厂商变体配对](https://github.com/microsoft/vscode/blob/5333c1dd678257d8b3d71cbd683e0923ad2d3d0d/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerVariants.ts#L25)。`-fast` 和 `hydra-gpt-fusion` 只用于界面；桥接层在创建、切换、更新和恢复时还原真实 GPT 或原生 `auto` 与 `fusionTier`，在返回当前选择时映射回界面 ID。按账号与会话隔离的选择快照由 DPAPI 保护，不含提示词。只有原生切换获准才更新，延迟切换等待模型事件。关闭会话释放内存，重连核对实际型号，删除会话清理偏好。
+速度使用 VS Code 的[同厂商变体配对](https://github.com/microsoft/vscode/blob/5333c1dd678257d8b3d71cbd683e0923ad2d3d0d/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerVariants.ts#L25)。`-fast` 和 `hydra-gpt-fusion` 只用于界面；桥接层在创建、切换、更新和恢复时还原真实 GPT 或原生 `auto` 与 `fusionTier`，在返回当前选择时映射回界面 ID。按账号与会话隔离的选择快照加密保存，不含提示词。只有原生切换获准才更新，延迟切换等待模型事件。关闭会话释放内存，重连核对实际型号，删除会话清理偏好。
 
 Standard 和 Fast 共用双方均支持的图片和思考档位，交集不包含原默认档位时不指定替代值。移除最近的排队项后按 Runtime 返回的待处理标识核对模型选择，移除普通消息不会取消模型切换。核对失败只重读一次队列，不重复移除；仍不确定的选择不能启用 Fast。直接切换 Fusion 档位时按 Runtime 确认的待生效或当前档位校验下一次路由。
 
@@ -30,7 +30,13 @@ Standard 和 Fast 共用双方均支持的图片和思考档位，交集不包�
 
 请求回调还检查 Copilot 自行选择的 GPT，避免后台模型请求绕回 GitHub 推理。仅将校验过的 Responses 正文交给订阅传输，不复制 GitHub 的请求头、地址或凭据。原生入口的主回答、压缩和子代理分别建立独立连接，均优先使用 WSS，请求间不复用响应 ID。未获授权、型号不可用和推理错误不触发跨提供商重试。非 Fusion 的其他模型继续使用原提供商。此入口不开放本机模型端口。
 
+可选的[执行身份](../README.md#执行身份可选)在型号和阶段校验后、计算请求缓存前缀前追加到订阅请求的 `instructions`，不写入 `input`。`execution_identity` 的 `model` 取自订阅目录匹配的型号。完整模式下，Fusion 的 `tier` 取自这轮实际路由的 `fusion_mode`，`role` 取自本次获准的阶段；获准单模型回退标为 `fallback`，子代理标为 `subagent`。不会沿用之前的主模型、队列中的下一档或尚未使用的备用型号。
+
 原生 Fusion 每次路由前，通过同一 Runtime 的 `session.model.list` 获取未经界面裁剪的目录和档位，不修改会话策略。对 `POST /model/fusion` 的原始响应、`session.fusion_resolved` 补充的型号和实际调用分别核对。只有核准的 `capi_plan` 才能执行原生分工。主模型、审查和压缩分别使用缓存键。按会话和路由尝试标识隔离轮次；确认上一轮交付后，新 `attemptId` 可以在 `session.idle` 之前启动下一轮。
+
+原生入口允许顶层 `fallback_model_id` / `fallbackModel` 等备用字段声明未使用的 Claude，不改写响应，也不将它加入允许集合。嵌套的修复、升级、追问及实际回退仍须核准。
+
+Windows 和 Linux 都可以[单独分流](COMPATIBILITY.md#fusion-分流)原生路由请求。在向 Copilot HTTPS 目标发送 `POST /model/fusion` 或无正文的 `GET /meta`、`GET /models` 前读取配置。默认跟随 SDK，已配置的专用出口仅在 `include_catalog: true` 时也用于共享模型目录。直连、指定代理或复用混合端口时单独建立客户端，配置相同的目录与编排请求复用连接池，禁止重定向和换出口重试。不改变其他 SDK 请求及订阅传输。
 
 原生 Fusion 按 `subagent.started` 的任务和代理标识绑定子代理，在推理时核对父代理、模型和订阅交集。每个子代理单独使用缓存键，结束或失败后撤销该任务的准入。子代理事件不结束主轮；收到完整响应的子调用计入所属阶段和总请求数，不能替代主阶段交付。
 

@@ -220,9 +220,33 @@ fn open(u: &Url) -> Result<()> {
     ensure!(result as isize > 32, "默认浏览器无法启动");
     Ok(())
 }
-#[cfg(not(windows))]
-fn open(_: &Url) -> Result<()> {
-    bail!("本版只支持 Windows 登录")
+#[cfg(target_os = "linux")]
+fn open(url: &Url) -> Result<()> {
+    use crate::storage::linux;
+    use std::io::IsTerminal;
+    if linux::is_wsl()? {
+        linux::powershell(
+            "$ErrorActionPreference='Stop'; Start-Process -FilePath ([Console]::ReadLine())",
+            url.as_str().as_bytes(),
+        )
+        .context("Windows 默认浏览器无法启动")?;
+    } else if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    {
+        let status = std::process::Command::new("/usr/bin/xdg-open")
+            .arg(url.as_str())
+            .status()
+            .context("请安装 xdg-utils 或在无图形界面的交互终端登录")?;
+        ensure!(status.success(), "xdg-open 启动默认浏览器失败：{status}");
+    } else {
+        ensure!(
+            std::io::stderr().is_terminal(),
+            "无图形界面，请在交互终端运行登录"
+        );
+        eprintln!(
+            "请在能访问此 Linux 主机 127.0.0.1 回调端口的浏览器中打开以下链接，不要分享：\n{url}"
+        );
+    }
+    Ok(())
 }
 impl Auth {
     fn login_registration(&self, reuse: bool) -> Result<Registration> {

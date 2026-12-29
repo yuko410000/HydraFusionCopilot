@@ -232,11 +232,17 @@ impl CopilotRequestHandler for Replay {
                         }
                         plan
                     }
-                    Some("hydrafusion-max") => json!({
-                        "fusion_mode":"hydrafusion-max","fusion_pattern":"solo","plan_version":"2",
-                        "steps":[{"role":"generation","model_id":if raw["prompt"] == "unsupported" {"claude-test"} else {REPAIR},"reasoning_effort":"high"}],
-                        "session":{"token":"offline-max","expires_at":0}
-                    }),
+                    Some("hydrafusion-max") => {
+                        let mut plan = json!({
+                            "fusion_mode":"hydrafusion-max","fusion_pattern":"solo","plan_version":"2",
+                            "steps":[{"role":"generation","model_id":if raw["prompt"] == "unsupported" {"claude-test"} else {REPAIR},"reasoning_effort":"high"}],
+                            "session":{"token":"offline-max","expires_at":0}
+                        });
+                        if raw["prompt"] == "unused Claude fallback" {
+                            plan["fallback_model_id"] = "claude-test".into();
+                        }
+                        plan
+                    }
                     _ => cascade(match raw["prompt"].as_str() {
                         Some("Check another example.") => DRAFT,
                         _ => REPAIR,
@@ -470,7 +476,6 @@ async fn offline_runtime(cwd: &tempfile::TempDir) -> Result<(MockServer, tokio::
     Ok((server, child))
 }
 
-#[cfg(windows)]
 async fn plan_replay(
     cwd: &tempfile::TempDir,
     child: &mut tokio::process::Child,
@@ -497,7 +502,6 @@ async fn plan_replay(
     Ok((replay, client))
 }
 
-#[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "本机 Runtime，隔离模拟账号、目录、预算和推理"]
 async fn native_budget_replay() -> Result<()> {
@@ -2943,6 +2947,53 @@ async fn native_auto_tier_replay() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn fusion_catalog_proxy_is_opt_in_and_scoped_before_session_creation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut handler, fake) = fixture(1)?;
+    handler.fusion_proxy = Some(fusion_proxy::FusionProxy::new(root.path().to_owned()));
+    handler.forwarder = Some(Arc::new(Replay::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let proxy = format!("http://{}", listener.local_addr()?);
+    let fetch = async |url: &str| {
+        let (req, ctx) = http_handler_inputs("catalog", "GET", url, http::HeaderMap::new(), b"");
+        handler.send_request(req, &ctx).await
+    };
+    for include_catalog in [false, true, false] {
+        configure_fusion_proxy(
+            root.path(),
+            Some(FusionProxyCommand::Set {
+                url: proxy.clone(),
+                include_catalog,
+            }),
+        )?;
+        for path in ["meta", "models?version=1"] {
+            let url = format!("https://api.githubcopilot.com/{path}");
+            if !include_catalog {
+                assert_eq!(fetch(&url).await?.status, 200);
+                continue;
+            }
+            let refuse = async {
+                let (mut socket, _) = listener.accept().await?;
+                let mut line = [0; b"CONNECT api.githubcopilot.com:443 HTTP/1.1\r\n".len()];
+                socket.read_exact(&mut line).await?;
+                assert_eq!(&line, b"CONNECT api.githubcopilot.com:443 HTTP/1.1\r\n");
+                socket.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (res, peer) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(fetch(&url), refuse)
+            })
+            .await?;
+            peer?;
+            assert_eq!(res?.status, 502, "目录连接失败不能回退到 SDK");
+        }
+        assert_eq!(fetch("https://api.github.com/meta").await?.status, 200);
+    }
+    assert!(fake.log.lock().is_empty());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "需要已校验的本机 Runtime；账号、GitHub 路由和模型均为离线模拟"]
 async fn native_fusion_replay() -> Result<()> {
@@ -2952,6 +3003,8 @@ async fn native_fusion_replay() -> Result<()> {
     let (input, output) = io::split(pipe);
     let (mut handler, fake) = fixture(76)?;
     handler.models = Catalog(models_fixture()?.into());
+    handler.fusion_proxy = Some(fusion_proxy::FusionProxy::new(cwd.path().to_owned()));
+    handler.identity_path = Some(identity::path(cwd.path()));
     handler.picker = Arc::new(picker::Picker::persistent(cwd.path().join("picker")));
     let replay = Arc::new(Replay::default());
     handler.forwarder = Some(replay.clone());
@@ -2966,6 +3019,15 @@ async fn native_fusion_replay() -> Result<()> {
     let client = Client::from_streams(ClientMode::CodingAgent, reader, writer, cwd.path().into())?;
     let test = async {
         client.verify_protocol_version().await?;
+        let blocked = session(&client, cwd.path(), true).await?;
+        storage::atomic(&cwd.path().join("vscode/fusion-proxy.json"), b"{")?;
+        let error = send_turn(&blocked, "invalid proxy config")
+            .await
+            .unwrap_err();
+        ensure!(error.to_string().contains("Fusion 分流配置无效"), "{error}");
+        assert!(replay.routes.lock().is_empty() && fake.log.lock().is_empty());
+        configure_fusion_proxy(cwd.path(), Some(FusionProxyCommand::Off))?;
+        configure_identity(cwd.path(), Some(IdentityCommand::Full))?;
         let high = session(&client, cwd.path(), false).await?;
         fake.next([
             Answer::Text("draft-one"),
@@ -2991,7 +3053,7 @@ async fn native_fusion_replay() -> Result<()> {
             "错误与拒绝原因不符：{denied}"
         );
         let max = session(&client, cwd.path(), true).await?;
-        let (answer, done) = send_turn(&max, TASK).await?;
+        let (answer, done) = send_turn(&max, "unused Claude fallback").await?;
         ensure!(answer == "single-max" && done["pattern"] == "single" && done["requestCount"] == 1);
         {
             let log = fake.log.lock();
@@ -3001,6 +3063,12 @@ async fn native_fusion_replay() -> Result<()> {
                     .collect::<Vec<_>>(),
                 [DRAFT, JUDGE, DRAFT, JUDGE, REPAIR, REPAIR]
             );
+            for (call, role) in log
+                .iter()
+                .zip(["primary", "judge", "primary", "judge", "repair", "single"])
+            {
+                assert_identity(call, if role == "single" { "Max" } else { "High" }, role);
+            }
             assert_eq!(log[0]["reasoning"]["effort"], "medium");
             assert_eq!(log[1]["reasoning"]["effort"], "high");
             assert_ne!(log[0]["prompt_cache_key"], log[1]["prompt_cache_key"]);
@@ -3014,6 +3082,7 @@ async fn native_fusion_replay() -> Result<()> {
             );
             assert_eq!(routes[1]["prompt"], "Recheck the bounds.");
             assert_eq!(routes[3]["fusion_mode"], "hydrafusion-max");
+            assert_eq!(routes[3]["prompt"], "unused Claude fallback");
         }
         speed_round_trip(&client, cwd.path(), &fake, &replay).await?;
         compact_on_switch(&client, cwd.path(), &fake).await?;
@@ -3431,6 +3500,16 @@ async fn queued_after_fusion(
     Ok(())
 }
 
+fn assert_identity(call: &Value, tier: &str, role: &str) {
+    let model = call["model"].as_str().unwrap();
+    let instructions = call["instructions"].as_str().unwrap();
+    assert_eq!(instructions.matches("<execution_identity>").count(), 1);
+    assert!(instructions.ends_with(&format!(
+        "<execution_identity>\n<model>{model}</model>\n<provider>OpenAI</provider>\n<orchestration>Copilot Fusion</orchestration>\n<tier>{tier}</tier>\n<role>{role}</role>\n</execution_identity>"
+    )));
+    assert!(!call["input"].to_string().contains("<execution_identity>"));
+}
+
 async fn parallel_subagents(session: &copilot_sdk::session::Session, fake: &Fake) -> Result<()> {
     let mut rx = session.subscribe();
     let start = fake.log.lock().len();
@@ -3471,6 +3550,10 @@ async fn parallel_subagents(session: &copilot_sdk::session::Session, fake: &Fake
     let log = fake.log.lock();
     let calls = &log[start..];
     assert_eq!(calls.len(), 7);
+    for call in &calls[1..6] {
+        assert_identity(call, "Max", "subagent");
+    }
+    assert_identity(&calls[6], "Max", "single");
     assert_eq!(calls[0]["prompt_cache_key"], calls[6]["prompt_cache_key"]);
     assert_eq!(
         calls[..6]
@@ -3598,6 +3681,7 @@ async fn outside_plan_fallback(
     let log = fake.log.lock();
     assert_eq!(log.len() - start, 1);
     assert_eq!(log[start]["model"], fallback);
+    assert_identity(&log[start], "Max", "fallback");
     Ok(())
 }
 
@@ -3823,6 +3907,8 @@ async fn compact_on_switch(client: &Client, cwd: &Path, fake: &Fake) -> Result<(
     assert_eq!(sent[1]["model"], DRAFT);
     assert_eq!(sent[2]["model"], JUDGE);
     assert_eq!(sent[0]["prompt_cache_key"], summary);
+    assert_identity(&sent[0], "High", "compaction");
+    assert_identity(&sent[1], "High", "primary");
     for field in [
         "tools",
         "tool_choice",
@@ -3846,6 +3932,7 @@ async fn compact_on_switch(client: &Client, cwd: &Path, fake: &Fake) -> Result<(
 }
 
 async fn speed_round_trip(client: &Client, cwd: &Path, fake: &Fake, replay: &Replay) -> Result<()> {
+    configure_identity(cwd, Some(IdentityCommand::Model))?;
     let fast = "hydra-gpt-fusion-fast";
     let catalog = client.list_models().await?;
     let entry = catalog
@@ -3900,6 +3987,7 @@ async fn speed_round_trip(client: &Client, cwd: &Path, fake: &Fake, replay: &Rep
     let mut events = session.subscribe();
     let (text, _) = send_turn(&session, TASK).await?;
     assert_eq!(text, "speed-fixed");
+    configure_identity(cwd, Some(IdentityCommand::Full))?;
     let mut warnings = Vec::new();
     loop {
         let event = events.recv().await?;
@@ -4004,6 +4092,14 @@ async fn speed_round_trip(client: &Client, cwd: &Path, fake: &Fake, replay: &Rep
     let log = fake.log.lock();
     let sent = &log[6..];
     assert_eq!(sent.len(), 9);
+    for call in sent[..3].iter().chain(&sent[5..]) {
+        let model = call["model"].as_str().unwrap();
+        assert!(call["instructions"].as_str().unwrap().ends_with(&format!(
+            "<execution_identity>\n<model>{model}</model>\n</execution_identity>"
+        )));
+    }
+    assert_identity(&sent[3], "Max", "single");
+    assert_identity(&sent[4], "Max", "single");
     for (request, fast) in sent
         .iter()
         .zip([true, false, true, true, false, false, true, true, false])
@@ -4042,7 +4138,7 @@ async fn native_fusion_stdio_live() -> Result<()> {
         .parent()
         .and_then(Path::parent)
         .context("找不到构建目录")?
-        .join("HydraFusionCopilot.exe");
+        .join(format!("HydraFusionCopilot{}", env::consts::EXE_SUFFIX));
     let mut child = Command::new(exe)
         .args(["--server", "--stdio", "--no-auto-update"])
         .current_dir(cwd.path())

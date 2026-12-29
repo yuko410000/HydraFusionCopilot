@@ -131,7 +131,7 @@ impl Services {
             Source::Copilot => self.github.get().map(|(c, _)| c),
         }
     }
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(crate) fn plan_slot(&self) -> &OnceCell<(Catalog, Arc<Router>)> {
         &self.plans
     }

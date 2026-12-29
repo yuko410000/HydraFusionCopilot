@@ -160,7 +160,7 @@ impl Auth {
         Ok(self.read()?.active().is_ok())
     }
     pub fn has_legacy(&self) -> Result<bool> {
-        if !self.read()?.client.is_empty() || self.label != "default" {
+        if !cfg!(windows) || !self.read()?.client.is_empty() || self.label != "default" {
             return Ok(false);
         }
         Ok(std::env::var_os("USERPROFILE").is_some_and(|path| {

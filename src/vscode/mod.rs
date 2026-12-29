@@ -1,10 +1,15 @@
 //! 保留 VS Code 的 Copilot 会话，只接管模型目录和 SDK 的推理回调。
 mod bridge;
+mod fusion_proxy;
+mod identity;
 mod inference;
 mod models;
 mod picker;
 #[cfg(test)]
 mod tests;
+
+pub use fusion_proxy::{FusionProxyCommand, configure_fusion_proxy};
+pub use identity::{IdentityCommand, configure_identity};
 
 use crate::{
     auth::{self, Auth},
@@ -87,6 +92,11 @@ pub async fn setup(
         "将下列设置合并到 VS Code 用户 settings.json：\n{}",
         serde_json::to_string_pretty(&settings)?
     );
+    #[cfg(target_os = "linux")]
+    println!(
+        "如果使用 WSL / SSH 远程 Agent Host，改在对应会话的 Open Host Settings 中合并下列根配置（不是 Remote Settings）：\n{}",
+        serde_json::to_string_pretty(&json!({"runtimePath": env::current_exe()?}))?
+    );
     println!("如已配置旧版 HydraFusionCopilot 自定义模型组，请删除该组及其本机密钥。");
     println!(
         "在 Agents 的 Copilot 栏选择原生 GPT。只显示双方都支持的 GPT，推理仅用 ChatGPT 订阅。"
@@ -123,6 +133,8 @@ pub async fn launch(args: &[OsString]) -> Result<i32> {
     let router = Router::new(&config.identity, Some(Arc::new(plan)), config.limit);
     let models = models::Catalog(config.models.into());
     let mut handler = inference::Handler::new(models, Arc::new(router));
+    handler.fusion_proxy = Some(fusion_proxy::FusionProxy::new(root.clone()));
+    handler.identity_path = Some(identity::path(&root));
     handler.picker = Arc::new(picker::Picker::persistent(
         root.join("vscode")
             .join("picker")

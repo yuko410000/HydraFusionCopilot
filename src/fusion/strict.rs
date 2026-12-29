@@ -207,7 +207,7 @@ impl SessionRoute {
     }
 
     pub(super) fn check_models(&self, value: &Value) -> Result<Option<String>> {
-        plan::outside(value, |id| self.models.contains_key(id))
+        plan::outside(value, |id, _| self.models.contains_key(id))
     }
 
     pub(super) fn alternate_tier(&self, s: &Progress, original: &str) -> Option<Recovery> {

@@ -815,6 +815,7 @@ async fn strict_uses_the_native_other_tier_only_before_any_inference() {
 #[tokio::test]
 async fn strict_checks_runtime_extras_and_never_cycles_or_retries_transport_errors() {
     for extra in [
+        json!({"fallbackModel":"claude-opus-5.5"}),
         json!({"fallbackModel":"gemini-other"}),
         json!({"followUpModel":"gpt-unknown"}),
         json!({"critics":[{"model":THIRD}]}),

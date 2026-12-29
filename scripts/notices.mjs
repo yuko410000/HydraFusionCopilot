@@ -1,4 +1,4 @@
-// Package only. The Windows program and its runtime installer need no Node.js.
+// Package only. The program and its runtime installer need no Node.js.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
 const [target, output] = process.argv.slice(2);
-if (!target?.match(/^x86_64-pc-windows-(gnu|msvc)$/) || !output) {
+if (!target?.match(/^x86_64-(pc-windows-(gnu|msvc)|unknown-linux-gnu)$/) || !output) {
   throw new Error('Expected a supported Rust target and output file');
 }
 const { packages } = JSON.parse(process.argv[4] ? fs.readFileSync(process.argv[4], 'utf8').replace(/^\uFEFF/,'') : execFileSync('cargo', [
